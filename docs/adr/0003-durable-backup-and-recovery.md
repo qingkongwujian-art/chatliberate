@@ -1,0 +1,5 @@
+# Durable backup and recovery
+
+Accepted in grilling round 3 (Q12A–Q18A). Deduplicate attachments by file ID within the backup scope, download new, missing or damaged files, and retain previously backed-up attachments even if no longer referenced. Persist each completed conversation independently; resume by rescanning and skipping successfully persisted unchanged snapshots rather than maintaining a separate task queue. Preserve the previous valid snapshot on failure. Track conversation and attachment completeness separately, report partial success, continue independent work, and retry outstanding failures on subsequent runs.
+
+The local backup index is rebuildable from durable files; interrupted updates must not destroy the last valid snapshot. Refresh Memory and Custom Instructions on each backup, writing only changes and retaining the last successful data on request failure. Generate Markdown incrementally from authoritative JSON and reconcile obsolete derived paths when titles or categories change. Concrete filesystem transaction and validation mechanisms remain implementation decisions; actual browser filesystem support is not yet verified.
