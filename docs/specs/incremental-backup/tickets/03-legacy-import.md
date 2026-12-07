@@ -8,7 +8,7 @@
 
 **Blocked by:** 02-safe-write-recovery.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q11,Q26,Q27; T02
 
