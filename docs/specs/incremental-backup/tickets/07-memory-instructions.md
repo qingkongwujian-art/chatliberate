@@ -8,7 +8,7 @@
 
 **Blocked by:** 03-legacy-import.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q17; T12
 

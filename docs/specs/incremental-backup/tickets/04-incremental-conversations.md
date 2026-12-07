@@ -8,7 +8,7 @@
 
 **Blocked by:** 03-legacy-import.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q4,Q6,Q7,Q8,Q10,Q14; T06,T07,T08,T09
 
