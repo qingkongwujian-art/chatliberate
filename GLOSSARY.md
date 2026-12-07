@@ -29,3 +29,15 @@ The distinct user and workspace identity to which backed-up data belongs.
 
 **Legacy ZIP Import**:
 Initialization of a Backup Repository from a previous ChatLiberate export, subject to identity and freshness validation.
+
+**Attachment Record**:
+A locally preserved attachment identified by its cloud file ID within a Backup Scope.
+
+**Partial Backup**:
+A backup with successfully preserved data and outstanding conversation or attachment failures that still require retry.
+
+**Backup Index**:
+A rebuildable inventory of locally preserved data and its backup status, distinct from the cloud Conversation Index.
+
+**Derived Markdown**:
+A human-readable representation of a Conversation Snapshot, not the authoritative backup data.
