@@ -132,7 +132,24 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
         if(!c.expectedEmail)throw new Error('Bind the intended account first');
         return native('repo-export-zip',{email:c.expectedEmail,...(message.workspaceId?{workspaceId:message.workspaceId}:{})});
       }
-      if(message.op==='run') return runBackup();
+      if(message.op==='current-conversation'){
+        // Identify the user's actual chat tab without opening or navigating one.
+        // Host permission covers chatgpt.com, so no broad "tabs" permission is
+        // needed; tabs without our content script are skipped.
+        const tabs=await chrome.tabs.query({url:'https://chatgpt.com/*'});
+        const candidates=[...tabs].sort((a,b)=>Number(b.active===true)-Number(a.active===true));
+        for(const tab of candidates){
+          if(typeof tab.id!=='number')continue;
+          try {
+            const reply=await chrome.tabs.sendMessage(tab.id,{type:'backup-current-conversation'});
+            if(reply?.ok&&typeof reply.id==='string'&&/^[a-zA-Z0-9_-]{1,180}$/.test(reply.id))return {id:reply.id};
+          } catch(error) {
+            if(!/Receiving end does not exist|Could not establish connection/.test(error.message)) throw error;
+          }
+        }
+        throw new Error('未找到当前 ChatGPT 对话；请先打开要强制备份的对话再重试');
+      }
+      if(message.op==='run') return runBackup('manual',message.options);
       if(message.op==='catchup') {
         await chrome.storage.local.set({lastAttempt:0});
         await chrome.alarms.create('backup-catchup',{when:Date.now()+5000,periodInMinutes:5});

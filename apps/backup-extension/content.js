@@ -31,6 +31,14 @@ function pushError(errors, category, error) {
   errors.push({ category, message:safeError(error) });
 }
 
+// The active tab's URL is the only trustworthy "current conversation" signal:
+// projects use /g/<id>/c/<conversation> and the plain view uses /c/<id>.
+// Parsing never calls the network; anything else is not a conversation page.
+function currentConversationId(pathname=location.pathname) {
+  const match=String(pathname??'').match(/(?:^|\/)c\/([a-zA-Z0-9_-]{1,180})(?:\/|$)/);
+  return match?match[1]:null;
+}
+
 async function getAccounts(session) {
   let response;
   for (const route of ['/backend-api/accounts/check/v4-2023-04-27','/backend-api/accounts/check']) {
@@ -237,13 +245,14 @@ async function commitConversation(session, workspaceId, item, throttle, errors) 
   await repairAttachments(session, workspaceId, id, throttle, errors);
 }
 
-async function planWorkspace(session, workspaceId, throttle, errors) {
+async function planWorkspace(session, workspaceId, throttle, errors, onItem) {
   let offset = 0;
   let current = 0;
   for (;;) {
     const page = await send('plan',{ workspaceId, offset, limit:200 });
     for (const item of page.items ?? []) {
       current += 1;
+      onItem?.(item);
       if (item.reason === 'attachment-repair') {
         await repairAttachments(session, workspaceId, item.id, throttle, errors);
       } else {
@@ -289,6 +298,13 @@ async function backup(trigger='manual', options={}) {
     const accounts=await getAccounts(session);
     const routing={mode:'workspace-cookie-and-fresh-session',sessionWorkspace:session.accountId,tokenWorkspace:tokenWorkspaceId(session.accessToken),checks:[]};
     const runOptions = options && typeof options==='object' ? options : {};
+    // Force current is scoped to exactly one conversation; force all needs no
+    // ids. Rejecting here keeps a malformed options object away from the host.
+    if (runOptions.forceCurrent && (!Array.isArray(runOptions.forceConversationIds) || runOptions.forceConversationIds.length !== 1)) {
+      throw new Error('强制当前对话需要一个有效的对话 ID');
+    }
+    const forcedIds = new Set(runOptions.forceCurrent ? runOptions.forceConversationIds : []);
+    const forcedScopes = new Set();
     await send('repo-begin',{email:session.email,accounts,trigger,routing,options:runOptions}); began=true;
     for (const account of accounts) {
       const errors=[];
@@ -301,7 +317,11 @@ async function backup(trigger='manual', options={}) {
         const throttle=throttleFor(config);
         indexComplete=await inventoryWorkspace(workspaceSession,account.id,throttle,errors);
         if(indexComplete || errors.some(error=>error.category==='index')) {
-          await planWorkspace(workspaceSession,account.id,throttle,errors);
+          await planWorkspace(workspaceSession,account.id,throttle,errors,item=>{
+            // A forced id must resolve to exactly one workspace before any
+            // full-range success pointer may be considered.
+            if (runOptions.forceCurrent && forcedIds.has(item.id)) forcedScopes.add(account.id);
+          });
         }
         await syncAuxiliary(workspaceSession,account.id,'memory',fetchMemories,throttle,errors);
         await syncAuxiliary(workspaceSession,account.id,'customInstructions',fetchCustomInstructions,throttle,errors);
@@ -313,6 +333,11 @@ async function backup(trigger='manual', options={}) {
         // the index or an auxiliary endpoint failed for that scope only.
         await send('workspace-finish',{ workspaceId:account.id, errors:errors.filter(error=>error.category!=='index'), indexComplete });
       }
+    }
+    if (runOptions.forceCurrent && forcedScopes.size !== 1) {
+      throw new Error(forcedScopes.size === 0
+        ? '当前对话不在任何可访问的备份范围中；请确认已打开本账号的对话并完成索引后重试'
+        : '当前对话同时属于多个备份范围，无法确定范围；请改用“强制全部”备份');
     }
     const finished=await send('run-finish'); began=false;
     return {state:finished.state};
@@ -347,6 +372,12 @@ async function diagnostics() {
   return {email:session.email,sessionWorkspace:session.accountId,tokenWorkspace:tokenWorkspaceId(session.accessToken),probes,cookieProbes,restoredWorkspace:document.cookie.match(/(?:^|;\s*)_account=([^;]+)/)?.[1],profileButtons:[...document.querySelectorAll('button')].filter(b=>/account|profile|workspace/.test(b.dataset.testid??'')).map(b=>({id:b.dataset.testid,label:b.textContent,aria:b.getAttribute('aria-label')})),scriptSources:[...document.scripts].map(s=>s.src).filter(Boolean),inlineAssets:[...document.scripts].filter(s=>!s.src).flatMap(s=>s.textContent.match(/(?:https:\/\/chatgpt.com)?\/cdn\/assets\/[^\s"'<>]+\.js/g)??[])};
 }
 chrome.runtime.onMessage.addListener((message,sender,respond)=>{
+  if(message.type==='backup-current-conversation'){
+    const id=currentConversationId();
+    if(!id){respond({ok:false,error:'当前页面不是可识别的 ChatGPT 对话'});return;}
+    respond({ok:true,id});
+    return;
+  }
   if(message.type==='backup-diagnostics'){diagnostics().then(result=>respond({ok:true,result})).catch(e=>respond({ok:false,error:safeError(e)}));return true;}
   if (message.type==='backup-identity') {
     fetchSessionFromPage().then(s=>respond({ok:true,email:s.email,loggedIn:!!s.accessToken})).catch(e=>respond({ok:false,error:safeError(e)}));

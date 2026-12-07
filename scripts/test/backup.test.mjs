@@ -298,10 +298,75 @@ test('restart after an interrupted commit recovers the previous snapshot and reb
 
 test('forceCurrent completes a scope but cannot satisfy the full-range success pointer',async t=>{
   const {root,run}=await simulate(t);
-  const response=await run('manual',{forceCurrent:true});
+  const response=await run('manual',{forceCurrent:true,forceConversationIds:['ordinary']});
   assert.equal(response.result.state,'complete');
   assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root,'status.json'))).lastSuccessAt,undefined);
+});
+
+test('force current fetches exactly the selected conversation and leaves full-range success untouched',async t=>{
+  const {root,requests,run}=await simulate(t);
+  assert.equal((await run()).result.state,'complete');
+  const latestBefore=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  const statusBefore=JSON.parse(fs.readFileSync(path.join(root,'status.json')));
+  requests.length=0;
+  const response=await run('manual',{forceCurrent:true,forceConversationIds:['ordinary']});
+  assert.equal(response.result.state,'complete');
+  const kinds=requestKind(requests);
+  assert.deepEqual(kinds.detail.map(r=>r.url.pathname.split('/').pop()),['ordinary'],'only the forced conversation is fetched');
+  assert.equal(kinds.attachment.length,0,'healthy attachments are reused');
+  const status=JSON.parse(fs.readFileSync(path.join(root,'status.json')));
+  assert.equal(status.fullRange,false);
+  assert.equal(status.state,'complete');
+  assert.equal(status.lastSuccessAt,statusBefore.lastSuccessAt,'force current never moves the success time');
+  assert.equal(status.lastSuccessSlot,statusBefore.lastSuccessSlot);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,'latest-success.json'))),latestBefore,'force current never moves the full-range pointer');
+  const report=JSON.parse(fs.readFileSync(status.reportPath));
+  assert.equal(report.fullRange,false);
+  assert.equal(report.scopes.find(scope=>scope.workspaceId==='personal').counts.forced,1);
+  assert.equal(report.scopes.find(scope=>scope.workspaceId==='team').counts.forced,0);
+});
+
+test('force all bypasses freshness for every conversation but reuses healthy attachments',async t=>{
+  const {root,requests,run}=await simulate(t);
+  assert.equal((await run()).result.state,'complete');
+  requests.length=0;
+  const response=await run('manual',{forceAll:true});
+  assert.equal(response.result.state,'complete');
+  const kinds=requestKind(requests);
+  assert.deepEqual(kinds.detail.map(r=>r.url.pathname.split('/').pop()).sort(),['archived','ordinary','project-chat'],'every conversation detail is refreshed');
+  assert.equal(kinds.attachment.length,0,'healthy attachments must never be re-downloaded');
+  const status=JSON.parse(fs.readFileSync(path.join(root,'status.json')));
+  assert.equal(status.fullRange,true);
+  const report=JSON.parse(fs.readFileSync(status.reportPath));
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.equal(personal.counts.forced,3);
+  assert.equal(personal.counts.skipped,0);
+  assert.equal(personal.counts.attachmentsDownloaded,0,'healthy attachments are not downloaded again');
+});
+
+test('force current without an id, an absent id or an id in two scopes fails clearly and records no success',async t=>{
+  const missingOption=await simulate(t);
+  const rejected=await missingOption.run('manual',{forceCurrent:true});
+  assert.equal(rejected.ok,false);
+  assert.match(rejected.error,/有效的对话 ID/);
+  assert.equal(fs.existsSync(path.join(missingOption.root,'latest-success.json')),false);
+
+  const absent=await simulate(t);
+  const notFound=await absent.run('manual',{forceCurrent:true,forceConversationIds:['not-in-any-scope']});
+  assert.equal(notFound.ok,false);
+  assert.match(notFound.error,/不在任何可访问的备份范围/);
+  assert.equal(fs.existsSync(path.join(absent.root,'latest-success.json')),false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(absent.root,'status.json'))).lastSuccessAt,undefined);
+
+  const ambiguousState=freshState();
+  ambiguousState.workspaces.team.ordinary=[listing('ordinary',{title:'Ordinary in team',updateTime:1700000100})];
+  const ambiguous=await simulate(t,{state:ambiguousState});
+  const multiple=await ambiguous.run('manual',{forceCurrent:true,forceConversationIds:['ordinary']});
+  assert.equal(multiple.ok,false);
+  assert.match(multiple.error,/同时属于多个备份范围/);
+  assert.equal(fs.existsSync(path.join(ambiguous.root,'latest-success.json')),false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(ambiguous.root,'status.json'))).lastSuccessAt,undefined);
 });
 
 test('429 honors Retry-After but caps the wait; fallback backoff is bounded; auth/404 stay classified',async t=>{
@@ -515,7 +580,7 @@ test('a complete no-op updates the slot and latest-success; partial and forceCur
   assert.equal(afterNoop.lastSuccessSlot,new Date(2026,10,11,18,0).toISOString());
   assert.equal(shouldRun(host.config(),new Date()),false,'a complete no-op satisfies the slot');
 
-  assert.equal((await run('manual',{forceCurrent:true})).result.state,'complete');
+  assert.equal((await run('manual',{forceCurrent:true,forceConversationIds:['ordinary']})).result.state,'complete');
   const forcedStatus=host.config().status;
   assert.equal(forcedStatus.fullRange,false);
   assert.equal(forcedStatus.state,'complete');
