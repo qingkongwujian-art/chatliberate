@@ -368,7 +368,7 @@ export async function fetchProjectConversationPage(
   };
 }
 
-async function downloadFile(
+export async function downloadFile(
   session: ChatGPTSession,
   ref: FileReference,
 ): Promise<{ data: Uint8Array; contentType: string; fileName?: string } | null> {
