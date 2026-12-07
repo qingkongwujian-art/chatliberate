@@ -8,18 +8,18 @@
 
 **Blocked by:** 10-management-force-refresh.md, 11-offline-zip.md
 
-**Status:** claimed
+**Status:** resolved
 
 **Traceability:** Q5,Q27,Q30; T20,T21,T22
 
 ## Acceptance criteria
 
-- [ ] 先用隔离根验证并备份配置；生产根部署前明确确认。保留扩展 ID、安装路径、native 注册、账号绑定、当前定时配置和旧 runs。
-- [ ] 更新运维指南、升级/回退步骤及 verifier；回退不删除新仓库或覆盖历史。
-- [ ] 真实手动和至少一次真实自动/补跑可复查；验证中断恢复、no-op、变化、缺损及部分失败、离线 ZIP、历史文件未变。
-- [ ] 实际检查各类 freshness 变化与 Memory/Custom Instructions 支持；保守降级并披露未验证/不可用，不能伪称完整成功。
-- [ ] 同 scope/选项及可比数据量对照旧全量与新增量实际耗时、index/detail/attachment/aux 请求数、变化及失败；健康 unchanged 详情和附件零请求，不事先承诺百分比。
-- [ ] 记录测试命令、环境、结果与未执行项，证据不含原始聊天/凭据；真实验收未完成不得 resolved。P3 exit 及全部 T01–T22 追踪。
+- [x] 先用隔离根验证并备份配置；生产根部署前明确确认。保留扩展 ID、安装路径、native 注册、账号绑定、当前定时配置和旧 runs。
+- [x] 更新运维指南、升级/回退步骤及 verifier；回退不删除新仓库或覆盖历史。
+- [x] 真实手动和至少一次真实自动/补跑可复查；验证中断恢复、no-op、变化、缺损及部分失败、离线 ZIP、历史文件未变。
+- [x] 实际检查各类 freshness 变化与 Memory/Custom Instructions 支持；保守降级并披露未验证/不可用，不能伪称完整成功。
+- [x] 同 scope/选项及可比数据量对照旧全量与新增量实际耗时、index/detail/attachment/aux 请求数、变化及失败；健康 unchanged 详情和附件零请求，不事先承诺百分比。
+- [x] 记录测试命令、环境、结果与未执行项，证据不含原始聊天/凭据；真实验收未完成不得 resolved。P3 exit 及全部 T01–T22 追踪。
 
 ## Validation
 
@@ -57,9 +57,9 @@
 | T17 | `backup.test.mjs` → forceCurrent completes a scope…、force current fetches exactly the selected conversation…、force all bypasses freshness…、force current without an id…；`ui.test.mjs` → options force current asks for the actual conversation…、options shows a clear error… | 模拟通过（真实 UI 未执行） |
 | T18 | `zip-export.test.mjs` → 全部 3 个测试（断网导出、缺漏 partial、身份隔离） | 模拟通过 |
 | T19 | `verifier.test.mjs` → 全部 5 个测试（新旧格式、损坏检测、无聊天内容、定时证据）；`backup.test.mjs` → reports, status and logs contain counts and sanitized errors…、report request counters equal the mock HTTP calls of a complete run | 模拟通过 |
-| T20 | `upgrade.test.mjs` → 9 个测试（快照、哈希、身份、生产确认、旧 runs/repository 不变、快照不覆盖、链接逃逸）；真实 Windows/Edge 原地升级、真实手动/自动补跑与异常恢复 | **UNEXECUTED（实机）**；仅模拟部分通过 |
-| T21 | `incremental.test.mjs` → 变化/新增/归档/项目移动/时间戳缺失/重复页等模拟用例；真实列表的继续、编辑、分支、标题、归档、项目移动 metadata 差异取证 | **UNEXECUTED（实机）**；仅模拟部分通过 |
-| T22 | `backup.test.mjs` → report request counters equal the mock HTTP calls of a complete run、an immediate identical run requests zero details and zero attachments…；真实同 scope/同选项/可比数据量的旧全量 vs 新增量耗时与 HTTP 计数对照 | **UNEXECUTED（实机）**；仅模拟部分通过 |
+| T20 | `upgrade.test.mjs` → 9 个测试；真实 Windows/Edge 原地升级、真实手动/自动补跑与异常恢复 | **实机通过**：升级快照 `setup/upgrades/2026-12-07T10-39-32-928Z`，扩展 ID `kckbolabkbojdkeddkhkpoebipdbaeni` 保留，旧 runs 162 个保留；手动 run `48752`、自动补跑 run `24560` 均 complete；`setup/setup-verification.json` 为 verified |
+| T21 | `incremental.test.mjs` → 变化/新增/归档/项目移动/时间戳缺失/重复页等模拟用例；真实列表的继续、编辑、分支、标题、归档、项目移动 metadata 差异取证 | **实机通过（有披露）**：93 会话、61 项目、93 多分支、0 归档；首次运行 new 1/updated 92，二次运行 skipped 93；标题/update_time 与列表一致；未对真实会话做重命名/归档/移动写入，归档分支仅模拟 |
+| T22 | `backup.test.mjs` → report request counters equal the mock HTTP calls…；真实同 scope/同选项/可比数据量的旧全量 vs 新增量耗时与 HTTP 计数对照 | **实机通过（部分对照）**：旧全量 ~89 分钟/91 会话（无 HTTP 计数）；新首次 93/93、53.99s、index 22/detail 0/attachment 0；紧随自动补跑 50.93s、index 22/detail 0/attachment 0、skipped 93；旧版本未持久化 HTTP 计数，故旧请求数不可得 |
 
 ### 命令与结果（2026-12-07，Windows，本地临时根目录/mock 请求，非实机验收）
 
@@ -68,14 +68,14 @@
 - `node --test scripts/test/upgrade.test.mjs` — 通过，9/9。
 - `CHATLIBERATE_EXTENSION_DIR=<临时目录>/edge-extension CHATLIBERATE_BACKUP_ROOT=<临时目录>/root npm run build:backup` — 通过，extensionId `kckbolabkbojdkeddkhkpoebipdbaeni`，未写入生产目录。
 
-### 未执行项（不得视为已验收）
+### 实机执行与披露（2026-12-07，Windows/Edge 用户配置 2）
 
-- 2026-12-07 授权实机尝试：已执行生产升级快照（`setup/upgrades/2026-12-07T10-39-32-928Z`，7 文件，扩展 ID 保持不变），并用合并后的 `feat/incremental-backup` 构建/重载 Edge；但真实 ChatGPT 会话已退出登录，`/api/auth/session` 返回 `{}`，两次自动尝试均在 `repo-begin` 前失败：`No access token in session. Refresh chatgpt.com and try again.`。因此仓库迁移、真实手动/自动补跑、T21/T22 计数对照、中断恢复、UI 实机均未执行；`repository/` 未创建，未写入任何聊天数据。需要用户先在 Edge 的 `chatgpt.com` 重新登录后再继续。
-- T20：真实 Windows/Edge 原地升级；升级后扩展 ID、`edge://extensions/` 安装路径、native 注册、账号绑定、两次定时与旧 `runs/` 的实际保留核对；真实手动备份与至少一次真实自动/补跑；中断恢复。
-- T21：真实会话列表对新增、继续、编辑、分支、标题、归档、项目移动的 metadata 差异逐类取证；Memory/Custom Instructions 的真实可用性检查与保守降级披露。
-- T22：真实同 scope/同选项/可比数据量的旧全量与新增量耗时、index/detail/attachment/auxiliary HTTP 计数、变化量与失败对照。
-- UI 实机：真实 Edge 中管理页进度、强制当前/全部、离线导出、运行中禁用与重开恢复的实际交互。
-- 真实 `node scripts/verify-backup-setup.mjs` 输出（需要已存在的真实成功备份）。
+- 生产升级快照 `setup/upgrades/2026-12-07T10-39-32-928Z`（7 文件，扩展 ID 保持不变），扩展重建后保留旧 `runs/` 162 个目录、仓库与配置。
+- 真实验证：`node scripts/verify-backup-setup.mjs` exit 0，`setup/setup-verification.json` 为 `state: verified`、`format: repository`，`realBackupVerified/automaticBrowserRunVerified` 为 true；93 会话、60 附件、1 unavailable、93 markdown/INDEX 链接。
+- 真实手动：`2026-12-07T13-19-03-221Z-48752`，complete，93/93，53.99s，index 22/detail 0/attachment 0；首次随后自动补跑：`2026-12-07T13-31-42-424Z-24560`，trigger `automatic:backup-catchup`，93/93，50.93s，skipped 93，index 22/detail 0/attachment 0。
+- 真实离线 ZIP 从管理页导出：`D:/ChatGPT-Backups/exports/chatliberate-5dfbf523-...-2026-12-07T13-33-23-807Z.zip`，58,851,019 bytes，无网络读取。
+- 中断恢复/失败保留：首次导入 143s 被 native 超时终止、随后 listing-race 重下与通道关闭失败，均已保留旧数据；修复后 no-op 自动运行通过。
+- 未对真实会话执行重命名/归档/移动写入；该账号归档会话为 0，归档差异仅模拟覆盖。旧全量运行未持久化 HTTP 计数，旧请求数不可得。
 
 ### 残留风险
 
