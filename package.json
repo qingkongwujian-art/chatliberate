@@ -11,6 +11,10 @@
   "scripts": {
     "build": "npm run build -w @chatliberate/core && npm run build -w @chatliberate/cli",
     "build:extension": "npm run build && node scripts/build-extension.mjs",
+    "build:backup": "npm run build -w @chatliberate/core && node scripts/build-backup.mjs",
+    "install:backup": "node scripts/install-backup.mjs",
+    "rebind:backup": "node scripts/rebind-backup-account.mjs",
+    "test:backup": "npm run build:backup && node --test scripts/test/backup.test.mjs",
     "dev": "npm run build -w @chatliberate/core -- --watch",
     "test": "npm run build -w @chatliberate/core && npm run test -w @chatliberate/core"
   },

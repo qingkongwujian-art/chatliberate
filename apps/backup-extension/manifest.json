@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "ChatLiberate 本机自动备份",
+  "version": "0.1.0",
+  "description": "每天备份 ChatGPT 聊天到本机，保留工作区、分支和附件，并核对缺漏。",
+  "permissions": [
+    "alarms",
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "查看备份状态"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwG2jcJceZo7XjnRBNrcFPPteU7ey1A0KtN6XtQMa+fLEmkZmztOVgUeq89L29cMb0b/8N+j3GEEXZFZiJTh2ZOE++KcKYXArWz9vkVmjqc9ibOAhZ3OlI5v1MrxPy/GMBzGkj8z/zhUM9ie9VINFS/c5304A+h9EjZqsjXruOl9uzTim0Hjf+zKeVouRoFhzNSjz/cDgHDo2LTlQRyPV83k/m05BlzP54NVMI7T+dZietDBLiW9fZGEBK2S83tpHK2mJLE23s6ZKVrtNfBBMk7W16OFLz1WMd7EM0t1u7XyLPpZiDcUT+TxxMZU0AfCD+qNWaA+sVDErysgjSFKsxQIDAQAB"
+}

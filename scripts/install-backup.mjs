@@ -1,0 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {execFileSync} from 'node:child_process';
+const source=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const root=process.env.CHATLIBERATE_BACKUP_ROOT||'D:/ChatGPT-Backups';
+const setup=path.join(root,'setup');
+fs.mkdirSync(setup,{recursive:true});
+const info=JSON.parse(fs.readFileSync(path.join(setup,'edge-extension/build-info.json'),'utf8'));
+const configFile=path.join(root,'config.json');
+if(!fs.existsSync(configFile))fs.writeFileSync(configFile,JSON.stringify({expectedEmail:null,times:[{hour:12,minute:30},{hour:18,minute:0}],enabled:true},null,2));
+const launcher=path.join(setup,'native-host.cmd');
+fs.writeFileSync(launcher, ['@echo off', 'set "CHATLIBERATE_BACKUP_ROOT='+root+'"', '"'+process.execPath+'" "'+path.join(source,'scripts/backup-host.mjs')+'"', ''].join('\r\n'));
+const manifestFile=path.join(setup,'native-host.json');
+fs.writeFileSync(manifestFile,JSON.stringify({name:'org.chatliberate.backup',description:'ChatLiberate local backup writer',path:launcher,type:'stdio',allowed_origins:['chrome-extension://'+info.extensionId+'/']},null,2));
+if(process.platform==='win32')execFileSync('reg.exe',['ADD','HKCU\\Software\\Microsoft\\Edge\\NativeMessagingHosts\\org.chatliberate.backup','/ve','/t','REG_SZ','/d',manifestFile,'/f'],{stdio:'pipe'});
+fs.writeFileSync(path.join(setup,'installation.json'),JSON.stringify({...info,nativeHost:manifestFile,node:process.execPath,installedAt:new Date().toISOString(),state:'awaiting-browser-extension-load'},null,2));
+console.log('Local host installed. Load unpacked extension in Edge: '+path.join(setup,'edge-extension'));
