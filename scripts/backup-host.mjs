@@ -183,6 +183,9 @@ export class BackupHost {
           finished: new Set(),
           transfers: new Map(),
           workspaceErrors: new Map(),
+          // Per-workspace report counters (additive; auxiliary is the only
+          // counter used by ticket 07, other phases add their own keys).
+          workspaceStats: new Map(m.accounts.map(account => [account.id, { auxiliary: {}, requests: { auxiliary: 0 } }])),
         };
         this.status('running', { runId, phase: 'repository' });
         this.log('repository-started', { runId, workspaceCount: m.accounts.length });
@@ -249,6 +252,21 @@ export class BackupHost {
         throw error;
       }
     }
+    if (m.op === 'aux' && this.repoRun) {
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      if (!run.scopes.has(workspaceId)) throw new Error('Unexpected workspace');
+      if (run.finished.has(workspaceId)) throw new Error('Workspace is not writable');
+      const c = json(this.configFile);
+      if (!c.expectedEmail || c.expectedEmail.trim().toLowerCase() !== run.email.trim().toLowerCase()) throw new Error('Account binding changed during backup');
+      // writeAuxiliary re-validates the repository/workspace identity internally.
+      const result = this.repository.writeAuxiliary({ email: run.email, workspaceId, kind: m.kind, status: m.status, data: m.data, sha256: m.sha256, error: m.error });
+      const stats = run.workspaceStats.get(workspaceId) ?? { auxiliary: {}, requests: { auxiliary: 0 } };
+      stats.auxiliary[result.kind] = result.status;
+      if (result.status === 'updated') stats.requests.auxiliary += 1;
+      run.workspaceStats.set(workspaceId, stats);
+      return result;
+    }
     if (m.op === 'workspace-finish' && this.repoRun) {
       const run = this.repoRun;
       const workspaceId = segment(m.workspaceId);
@@ -272,7 +290,8 @@ export class BackupHost {
       run.transfers.clear();
       const scopes = run.accounts.map(a => {
         const errors = run.workspaceErrors.get(a.id) ?? [];
-        return { workspaceId: a.id, state: errors.length ? 'partial' : 'complete', errors, conversationCount: this.repository.conversationCount(run.email, a.id) };
+        const stats = run.workspaceStats.get(a.id) ?? { auxiliary: {}, requests: { auxiliary: 0 } };
+        return { workspaceId: a.id, state: errors.length ? 'partial' : 'complete', errors, conversationCount: this.repository.conversationCount(run.email, a.id), auxiliary: stats.auxiliary, requests: stats.requests };
       });
       const state = scopes.every(s => s.state === 'complete') ? 'complete' : 'partial';
       const reportPath = this.repository.writeReport(run.runId, { schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state, scopes });
