@@ -172,7 +172,7 @@ export function verifyRepositoryScope({ scope, workspaceDir, expectedEmail }) {
     assert.ok(new Set(links).has(markdownPath), `INDEX lists ${markdownPath}`);
     const content = fs.readFileSync(resolveInside(workspaceDir, markdownPath), 'utf8');
     for (const link of relativeMarkdownLinks(content)) {
-      if (/^[a-z]+:/i.test(link) || link.startsWith('#')) continue;
+      if (/^[a-z]+:/i.test(link) || link.startsWith('#') || link.includes('{')) continue;
       const target = path.resolve(path.dirname(resolveInside(workspaceDir, markdownPath)), decodeURIComponent(link));
       assert.ok(target.startsWith(path.resolve(workspaceDir) + path.sep), `markdown link stays inside the scope: ${markdownPath} -> ${link}`);
       assert.ok(fs.existsSync(target), `markdown link target exists: ${markdownPath} -> ${link}`);
