@@ -187,6 +187,41 @@ export async function exportAllConversations(
   };
 }
 
+export interface ConversationIndexPage {
+  items: ConversationSummary[];
+  total: number | null;
+  has_more: boolean;
+}
+
+/**
+ * Fetch one page of the ordinary or archived conversation listing.
+ * Returns freshly allocated summaries so callers may annotate them freely.
+ */
+export async function fetchConversationIndexPage(
+  session: ChatGPTSession,
+  options: { offset?: number; limit?: number; archived?: boolean } = {},
+): Promise<ConversationIndexPage> {
+  const { offset = 0, limit = 100, archived = false } = options;
+  if (!Number.isInteger(offset) || offset < 0) throw new Error('Invalid conversation index offset');
+  if (!Number.isInteger(limit) || limit < 1) throw new Error('Invalid conversation index limit');
+
+  const url = `${getApiBase()}/conversations?offset=${offset}&limit=${limit}&order=updated&is_archived=${archived}`;
+  const response = await fetchWithRetry(url, { headers: createHeaders(session) });
+  const data = await response.json();
+
+  if (!Array.isArray(data.items) || data.items.some((item: ConversationSummary) => !item?.id)) {
+    throw new Error('Unexpected conversations index response');
+  }
+  const items: ConversationSummary[] = data.items.map((item: ConversationSummary) => ({ ...item }));
+  const total = typeof data.total === 'number' ? data.total : null;
+  const has_more = typeof data.has_more === 'boolean'
+    ? data.has_more
+    : total !== null
+      ? offset + items.length < total
+      : items.length === limit;
+  return { items, total, has_more };
+}
+
 async function indexConversations(
   session: ChatGPTSession,
   index: ConversationSummary[],
@@ -206,15 +241,12 @@ async function indexConversations(
       if (signal?.aborted) throw new Error('Export cancelled');
       await throttle.wait();
 
-      const url = `${getApiBase()}/conversations?offset=${offset}&limit=${CONVERSATIONS_PER_PAGE}&order=updated&is_archived=${archived}`;
-      const response = await fetchWithRetry(url, { headers: createHeaders(session) });
-      const data = await response.json();
-
-      if (!Array.isArray(data.items) || data.items.some((item: ConversationSummary) => !item.id)) {
-        throw new Error('Unexpected conversations index response');
-      }
-      const items = data.items;
-      if (items.some((item: ConversationSummary) => pageIds.has(item.id))) throw new Error('Repeated conversation page; index changed or pagination failed');
+      const { items, has_more: pageHasMore } = await fetchConversationIndexPage(session, {
+        offset,
+        limit: CONVERSATIONS_PER_PAGE,
+        archived,
+      });
+      if (items.some((item) => pageIds.has(item.id))) throw new Error('Repeated conversation page; index changed or pagination failed');
       for (const item of items) {
         pageIds.add(item.id);
         if (!seen.has(item.id)) {
@@ -230,9 +262,7 @@ async function indexConversations(
       });
 
       offset += items.length;
-      hasMore = typeof data.has_more === 'boolean' ? data.has_more
-        : typeof data.total === 'number' ? offset < data.total
-        : items.length === CONVERSATIONS_PER_PAGE;
+      hasMore = pageHasMore;
       if (hasMore && !items.length) throw new Error('Empty conversation page before end of index');
     }
   }
@@ -249,7 +279,7 @@ async function indexConversations(
 
       while (hasMore) {
         await throttle.wait();
-        const { items, nextCursor } = await fetchProjectConversations(session, project.id, cursor);
+        const { items, nextCursor } = await fetchProjectConversationPage(session, project.id, cursor);
 
         for (const item of items) {
           if (!seen.has(item.id)) {
@@ -311,10 +341,10 @@ export async function fetchProjects(session: ChatGPTSession): Promise<ProjectInf
   return [...projects.values()];
 }
 
-async function fetchProjectConversations(
+export async function fetchProjectConversationPage(
   session: ChatGPTSession,
   projectId: string,
-  cursor: string | null,
+  cursor: string | null = null,
 ): Promise<{ items: ConversationSummary[]; nextCursor: string | null }> {
   const params = new URLSearchParams({ limit: '50' });
   if (cursor) params.set('cursor', cursor);
@@ -327,11 +357,12 @@ async function fetchProjectConversations(
   const nextCursor = data.next_cursor ?? data.cursor ?? null;
   if (data.has_more && !nextCursor) throw new Error('Project conversations have more entries without a cursor');
   return {
+    // Keep every listing field (archive/project annotations included) and stamp
+    // the project id so incremental planning sees the same scope identity.
     items: data.items.map((item: ConversationSummary) => ({
+      ...item,
       id: item.id,
-      title: item.title,
-      create_time: item.create_time,
-      update_time: item.update_time,
+      _projectId: (item as unknown as Record<string, unknown>)._projectId ?? projectId,
     })),
     nextCursor: data.has_more === false ? null : nextCursor,
   };

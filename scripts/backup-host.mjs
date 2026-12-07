@@ -3,12 +3,46 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { extractFileReferences, countBranches, toMarkdownExportLayout, toOpenAIExportFormat } from '../packages/core/dist/index.js';
-import { BackupRepository, SCHEMA_VERSION } from './backup-repository.mjs';
+import { BackupRepository, SCHEMA_VERSION, mergeListing, normalizeListing } from './backup-repository.mjs';
 
 import {scheduleTimes,dueSlot} from '../apps/backup-extension/schedule.js';
 
 export const ROOT = process.env.CHATLIBERATE_BACKUP_ROOT || 'D:/ChatGPT-Backups';
 const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+// Reports and logs are structural only: never persist titles, chat text, tokens or URLs.
+function sanitizeMessage(value) {
+  return String(value ?? 'unknown error')
+    .replace(/https?:\/\/[^\s"']+/gi, '[url]')
+    .slice(0, 300);
+}
+function normalizeErrors(list, category) {
+  if (!Array.isArray(list)) throw new Error('Missing errors');
+  return list.map(entry => (entry && typeof entry === 'object' && !Array.isArray(entry)
+    ? { category: sanitizeMessage(entry.category ?? category).slice(0, 60), message: sanitizeMessage(entry.message ?? entry.error) }
+    : { category, message: sanitizeMessage(entry) }));
+}
+function freshRepoStats() {
+  return {
+    scanned: 0, new: 0, updated: 0, skipped: 0, uncertain: 0, forced: 0, failed: 0, cloudMissing: 0,
+    attachmentsDownloaded: 0, attachmentsReused: 0, attachmentsFailed: 0,
+    auxiliary: {},
+    requests: { index: 0, detail: 0, attachment: 0, auxiliary: 0 },
+  };
+}
+// Run options are validated once so every later op can rely on their shape.
+function repoRunOptions(options = {}) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || Array.isArray(options))) throw new Error('Invalid run options');
+  const value = options ?? {};
+  if (value.forceAll !== undefined && typeof value.forceAll !== 'boolean') throw new Error('Invalid run options');
+  if (value.forceCurrent !== undefined && typeof value.forceCurrent !== 'boolean') throw new Error('Invalid run options');
+  const ids = value.forceConversationIds ?? [];
+  if (!Array.isArray(ids) || ids.length > 5000) throw new Error('Invalid run options');
+  return {
+    forceAll: value.forceAll === true,
+    forceCurrent: value.forceCurrent === true,
+    forceConversationIds: ids.map(id => segment(id)),
+  };
+}
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
@@ -162,12 +196,34 @@ export class BackupHost {
       if (!c.expectedEmail || typeof m.email !== 'string' || c.expectedEmail.trim().toLowerCase() !== m.email.trim().toLowerCase()) throw new Error('Wrong account or account not bound');
       if (!Array.isArray(m.accounts) || !m.accounts.length || new Set(m.accounts.map(a => a.id)).size !== m.accounts.length) throw new Error('Workspace discovery is incomplete');
       m.accounts.forEach(a => segment(a.id));
+      const options = repoRunOptions(m.options);
       this.acquireLock();
       try {
         this.repository = new BackupRepository(this.root, this.repositoryOptions());
         this.repository.ensure();
         const scopes = new Map();
-        for (const account of m.accounts) scopes.set(account.id, this.repository.openScope({ email: m.email, workspaceId: account.id, name: account.name }));
+        const startedAt = Date.now();
+        for (const account of m.accounts) {
+          scopes.set(account.id, {
+            workspaceId: account.id,
+            scope: this.repository.openScope({ email: m.email, workspaceId: account.id, name: account.name }),
+            index: new Map(),
+            indexPages: 0,
+            indexDone: false,
+            indexComplete: false,
+            indexErrors: [],
+            indexDuplicates: 0,
+            plan: null,
+            planStats: null,
+            stats: freshRepoStats(),
+            committed: new Set(),
+            planned: new Set(),
+            finished: false,
+            finishState: null,
+            finishErrors: [],
+            startedAt,
+          });
+        }
         // Recover interrupted commits/transfers before accepting new chunks.
         this.repository.recoverAll();
         const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
@@ -176,16 +232,13 @@ export class BackupHost {
           email: m.email.trim(),
           accounts: m.accounts,
           trigger: typeof m.trigger === 'string' ? m.trigger : 'manual',
-          options: m.options ?? {},
+          options,
           routing: m.routing,
           startedAt: new Date().toISOString(),
           scopes,
           finished: new Set(),
           transfers: new Map(),
-          workspaceErrors: new Map(),
-          // Per-workspace report counters (additive; auxiliary is the only
-          // counter used by ticket 07, other phases add their own keys).
-          workspaceStats: new Map(m.accounts.map(account => [account.id, { auxiliary: {}, requests: { auxiliary: 0 } }])),
+          sharedErrors: [],
         };
         this.status('running', { runId, phase: 'repository' });
         this.log('repository-started', { runId, workspaceCount: m.accounts.length });
@@ -230,25 +283,139 @@ export class BackupHost {
       }
       return this.repository.inventory({ email: m.email, workspaceId, offset: m.offset ?? 0, limit: m.limit ?? 200 });
     }
+    if (m.op === 'index-page' && this.repoRun) {
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      const ws = run.scopes.get(workspaceId);
+      if (!ws) throw new Error('Unexpected workspace');
+      if (ws.finished) throw new Error('Workspace is not writable');
+      if (ws.indexDone) throw new Error('Conversation index is already finished');
+      if (!Array.isArray(m.items)) throw new Error('Missing index items');
+      if (m.items.length > 200) throw new Error('Index page is too large');
+      const done = m.done === true;
+      const complete = m.complete === true;
+      if (!done && !m.items.length) throw new Error('empty-index-page');
+      if (JSON.stringify(m.items).length > 512 * 1024) throw new Error('Index page is too large');
+      const errors = m.errors === undefined ? [] : normalizeErrors(m.errors, 'index');
+      if (errors.length > 50) throw new Error('Too many index errors');
+      let duplicates = 0;
+      for (const item of m.items) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Malformed index item');
+        const listing = normalizeListing(item);
+        const existing = ws.index.get(listing.id);
+        if (existing) {
+          duplicates += 1;
+          ws.index.set(listing.id, mergeListing(existing, listing));
+        } else ws.index.set(listing.id, listing);
+      }
+      ws.indexPages += 1;
+      ws.indexDuplicates += duplicates;
+      ws.stats.requests.index += 1;
+      ws.indexErrors.push(...errors);
+      ws.stats.scanned = ws.index.size;
+      let result = { ok: true, complete: false, scanned: ws.index.size, duplicates: ws.indexDuplicates };
+      if (done) {
+        // Only a done, error-free page sequence may reconcile cloud state.
+        const reconciled = this.repository.reconcileIndex({
+          email: run.email,
+          workspaceId,
+          items: [...ws.index.values()],
+          runId: run.runId,
+          complete: complete && ws.indexErrors.length === 0,
+        });
+        ws.indexDone = true;
+        ws.indexComplete = complete && ws.indexErrors.length === 0;
+        ws.stats.scanned = reconciled.scanned;
+        ws.stats.cloudMissing = reconciled.cloudMissing;
+        result = { ok: true, complete: ws.indexComplete, scanned: reconciled.scanned, duplicates: ws.indexDuplicates };
+      }
+      return result;
+    }
+    if (m.op === 'plan' && this.repoRun) {
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      const ws = run.scopes.get(workspaceId);
+      if (!ws) throw new Error('Unexpected workspace');
+      if (!ws.indexDone) throw new Error('Conversation index is not finished');
+      if (!ws.plan) {
+        ws.plan = this.repository.planWorkspace({
+          email: run.email,
+          workspaceId,
+          indexItems: [...ws.index.values()],
+          runId: run.runId,
+          options: { ...run.options, indexComplete: ws.indexComplete },
+        });
+        ws.planStats = ws.plan.stats;
+        ws.stats.scanned = ws.planStats.scanned;
+        ws.stats.skipped = ws.planStats.skipped;
+        ws.stats.uncertain = ws.planStats.uncertain;
+        ws.stats.forced = ws.planStats.forced;
+        for (const item of ws.plan.items) ws.planned.add(item.id);
+      }
+      const offset = Number.isInteger(m.offset) && m.offset >= 0 ? m.offset : 0;
+      const limit = Number.isInteger(m.limit) && m.limit > 0 && m.limit <= 200 ? m.limit : 200;
+      const items = ws.plan.items.slice(offset, offset + limit);
+      const nextOffset = offset + items.length < ws.plan.items.length ? offset + items.length : null;
+      return { items, nextOffset, indexComplete: ws.indexComplete };
+    }
+    if (m.op === 'conversation-refs' && this.repoRun) {
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      const ws = run.scopes.get(workspaceId);
+      if (!ws) throw new Error('Unexpected workspace');
+      const id = segment(m.id);
+      let raw;
+      try { raw = json(safeJoin(ws.scope.dir, 'conversations', id, 'raw.json')); }
+      catch { throw new Error('Conversation snapshot is not readable'); }
+      let refs = [];
+      try { refs = extractFileReferences(raw) ?? []; } catch { refs = []; }
+      return {
+        refs: refs
+          .filter(ref => ref && typeof ref.fileId === 'string' && ref.fileId)
+          .map(ref => ({ fileId: ref.fileId, type: ref.type ?? null, metadata: ref.metadata ?? null, conversationId: id })),
+      };
+    }
     if (m.op === 'chunk' && this.repoRun) return this.repoChunk(m);
     if (m.op === 'conversation-commit' && this.repoRun) {
       const run = this.repoRun;
       const workspaceId = segment(m.workspaceId);
-      if (!run.scopes.has(workspaceId) || run.finished.has(workspaceId)) throw new Error('Workspace is not writable');
+      const ws = run.scopes.get(workspaceId);
+      if (!ws || ws.finished) throw new Error('Workspace is not writable');
       const id = segment(m.id);
-      const scopeDir = run.scopes.get(workspaceId).dir;
-      const part = safeJoin(scopeDir, 'conversations', id, '.raw.part');
+      const part = safeJoin(ws.scope.dir, 'conversations', id, '.raw.part');
       if (!fs.existsSync(part)) throw new Error('Transfer is incomplete');
       const buffer = fs.readFileSync(part);
+      // The listing is the merged index view when the conversation was indexed;
+      // freshness is only granted when the fetched raw agrees with it.
+      const listing = normalizeListing({ ...(m.summary ?? {}), id });
+      const indexed = ws.index.get(id);
+      const summary = indexed ? mergeListing(indexed, listing) : listing;
+      let raw = null;
+      try { raw = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, '')); } catch { raw = null; }
+      const rawUpdate = typeof raw?.update_time === 'number' ? raw.update_time : null;
+      const rawTitle = typeof raw?.title === 'string' ? raw.title : null;
+      const agreed = ws.indexDone && ws.indexComplete && rawUpdate !== null && rawUpdate === summary.updateTime && rawTitle === (summary.title ?? null);
+      // Legacy clients never published an index; leave the default pending state.
+      const freshness = ws.indexDone
+        ? (agreed ? { trusted: true, reason: 'index-verified' } : { trusted: false, reason: 'listing-race' })
+        : undefined;
+      const isNew = !this.repository.readMeta(run.email, workspaceId, id);
       try {
-        const item = this.repository.commitConversation({ email: run.email, workspaceId, id, summary: m.summary ?? {}, sha256: m.sha256, bytes: m.bytes, buffer });
+        const item = this.repository.commitConversation({
+          email: run.email, workspaceId, id, summary, listing: summary, ...(freshness ? { freshness } : {}),
+          sha256: m.sha256, bytes: m.bytes, buffer,
+        });
         fs.rmSync(part, { force: true });
         run.transfers.delete(`${workspaceId}:conversation:${id}`);
+        ws.committed.add(id);
+        ws.stats.requests.detail += 1;
+        if (isNew) ws.stats.new += 1; else ws.stats.updated += 1;
         return { ok: true, item };
       } catch (error) {
         // A failed commit must not leave the transfer marked complete: the
         // client may retry from offset 0, which overwrites the part file.
         run.transfers.delete(`${workspaceId}:conversation:${id}`);
+        ws.stats.failed += 1;
         throw error;
       }
     }
@@ -261,24 +428,59 @@ export class BackupHost {
       if (!c.expectedEmail || c.expectedEmail.trim().toLowerCase() !== run.email.trim().toLowerCase()) throw new Error('Account binding changed during backup');
       // writeAuxiliary re-validates the repository/workspace identity internally.
       const result = this.repository.writeAuxiliary({ email: run.email, workspaceId, kind: m.kind, status: m.status, data: m.data, sha256: m.sha256, error: m.error });
-      const stats = run.workspaceStats.get(workspaceId) ?? { auxiliary: {}, requests: { auxiliary: 0 } };
-      stats.auxiliary[result.kind] = result.status;
-      if (result.status === 'updated') stats.requests.auxiliary += 1;
-      run.workspaceStats.set(workspaceId, stats);
+      const ws = run.scopes.get(workspaceId);
+      ws.stats.auxiliary[result.kind] = result.status;
+      if (result.status === 'updated') ws.stats.requests.auxiliary += 1;
       return result;
     }
     if (m.op === 'workspace-finish' && this.repoRun) {
       const run = this.repoRun;
       const workspaceId = segment(m.workspaceId);
-      if (!run.scopes.has(workspaceId)) throw new Error('Unexpected workspace');
-      if (run.finished.has(workspaceId)) throw new Error('Workspace already finished');
+      const ws = run.scopes.get(workspaceId);
+      if (!ws) throw new Error('Unexpected workspace');
+      if (ws.finished) throw new Error('Workspace already finished');
       if ([...run.transfers.keys()].some(key => key.startsWith(`${workspaceId}:`))) throw new Error('Workspace has incomplete transfers');
-      if (!Array.isArray(m.errors)) throw new Error('Missing errors');
-      run.finished.add(workspaceId);
-      run.workspaceErrors.set(workspaceId, m.errors);
+      const errors = [...ws.indexErrors, ...normalizeErrors(m.errors, 'workspace')];
+      if (!ws.indexDone) {
+        // Legacy clients (pre-index protocol) keep their previous semantics.
+        ws.indexDone = true;
+        ws.indexComplete = m.indexComplete !== false;
+      } else if (m.indexComplete !== undefined && (m.indexComplete === true) !== ws.indexComplete) {
+        errors.push({ category: 'index', message: 'Index completion mismatch between client and host' });
+      }
+      const planned = [...ws.planned];
+      const deferred = [];
+      const uncommitted = [];
+      for (const id of planned) {
+        if (ws.committed.has(id)) continue;
+        const reason = ws.plan?.items.find(item => item.id === id)?.reason;
+        if (reason === 'attachment-repair') deferred.push(id);
+        else uncommitted.push(id);
+      }
+      if (uncommitted.length) errors.push({ category: 'commit', message: `${uncommitted.length} planned conversations were not committed` });
+      if (deferred.length) errors.push({ category: 'attachments', message: `${deferred.length} conversations need attachment repair (deferred to a later stage)` });
+      if (!ws.indexComplete) errors.push({ category: 'index', message: 'Conversation index was incomplete' });
       const conversationCount = this.repository.conversationCount(run.email, workspaceId);
-      const state = m.errors.length ? 'partial' : 'complete';
-      return { ok: true, state, conversationCount };
+      ws.finished = true;
+      ws.finishState = errors.length ? 'partial' : 'complete';
+      ws.finishErrors = errors;
+      run.finished.add(workspaceId);
+      const counts = {
+        scanned: ws.stats.scanned,
+        planned: planned.length,
+        committed: ws.committed.size,
+        deferred: deferred.length,
+        skipped: ws.stats.skipped,
+        new: ws.stats.new,
+        updated: ws.stats.updated,
+        uncertain: ws.stats.uncertain,
+        forced: ws.stats.forced,
+        failed: ws.stats.failed,
+        cloudMissing: ws.stats.cloudMissing,
+        duplicates: ws.indexDuplicates,
+        requests: { ...ws.stats.requests },
+      };
+      return { ok: true, state: ws.finishState, conversationCount, counts };
     }
     if (m.op === 'run-finish' && this.repoRun) {
       const run = this.repoRun;
@@ -288,13 +490,40 @@ export class BackupHost {
         try { this.repository.cleanupTransfers(run.email, account.id); } catch { /* report the run regardless */ }
       }
       run.transfers.clear();
+      // A conversation id owned by two workspaces would overwrite snapshots and
+      // attachments; such a run can never be a success.
+      const owners = new Map();
+      for (const ws of run.scopes.values()) {
+        // Include skipped index entries: an unchanged conversation in one scope
+        // and a changed one in another still collide on durable paths.
+        for (const id of new Set([...ws.index.keys(), ...ws.planned, ...ws.committed])) {
+          const list = owners.get(id) ?? [];
+          list.push(ws.workspaceId);
+          owners.set(id, list);
+        }
+      }
+      const overlaps = [...owners.entries()].filter(([, ids]) => new Set(ids).size > 1).map(([id]) => id);
+      const sharedErrors = [...run.sharedErrors];
+      if (overlaps.length) sharedErrors.push({ category: 'workspace-overlap', message: `${overlaps.length} conversation ids appear in more than one workspace` });
       const scopes = run.accounts.map(a => {
-        const errors = run.workspaceErrors.get(a.id) ?? [];
-        const stats = run.workspaceStats.get(a.id) ?? { auxiliary: {}, requests: { auxiliary: 0 } };
-        return { workspaceId: a.id, state: errors.length ? 'partial' : 'complete', errors, conversationCount: this.repository.conversationCount(run.email, a.id), auxiliary: stats.auxiliary, requests: stats.requests };
+        const ws = run.scopes.get(a.id);
+        return {
+          workspaceId: a.id,
+          state: ws?.finishState ?? 'partial',
+          indexComplete: ws?.indexComplete === true,
+          conversationCount: this.repository.conversationCount(run.email, a.id),
+          counts: { ...(ws?.stats ?? freshRepoStats()), planned: ws?.planned.size ?? 0, committed: ws?.committed.size ?? 0 },
+          auxiliary: ws?.stats.auxiliary ?? {},
+          requests: { ...(ws?.stats.requests ?? freshRepoStats().requests) },
+          durationMs: typeof ws?.startedAt === 'number' ? Date.now() - ws.startedAt : null,
+          errors: ws?.finishErrors ?? [],
+        };
       });
-      const state = scopes.every(s => s.state === 'complete') ? 'complete' : 'partial';
-      const reportPath = this.repository.writeReport(run.runId, { schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state, scopes });
+      const state = sharedErrors.length || scopes.some(s => s.state !== 'complete') ? 'partial' : 'complete';
+      const reportPath = this.repository.writeReport(run.runId, {
+        schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state,
+        indexComplete: scopes.every(s => s.indexComplete), errors: sharedErrors, scopes,
+      });
       const details = {
         runId: run.runId,
         reportPath,
@@ -303,14 +532,14 @@ export class BackupHost {
         current: scopes.reduce((n, s) => n + s.conversationCount, 0),
         problem: state === 'complete' ? null : 'Some scopes did not complete; see the repository report',
       };
-      if (state === 'complete') {
+      const fullRange = run.options.forceCurrent !== true;
+      if (state === 'complete' && fullRange) {
         details.lastSuccessAt = finishedAt;
         details.lastSuccessSlot = dueSlot(new Date(run.startedAt), json(this.configFile));
         writeJson(path.join(this.root, 'latest-success.json'), { runId: run.runId, reportPath, repositoryRoot: this.repository.dir, finishedAt });
       }
       this.status(state, details);
       this.log('repository-finished', { runId: run.runId, state });
-      const fullRange = run.options.forceCurrent !== true;
       this.releaseLock();
       this.repository = undefined;
       this.repoRun = undefined;
@@ -445,7 +674,7 @@ export class BackupHost {
     if (!run.scopes.has(workspaceId) || run.finished.has(workspaceId)) throw new Error('Workspace is not writable');
     const id = segment(m.id);
     if (!['conversation', 'file'].includes(m.kind) || typeof m.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(m.data)) throw new Error('Invalid transfer');
-    const scopeDir = run.scopes.get(workspaceId).dir;
+    const scopeDir = run.scopes.get(workspaceId).scope.dir;
     const key = `${workspaceId}:${m.kind}:${id}`;
     const offset = run.transfers.get(key) ?? 0;
     if (m.offset !== offset) throw new Error('Transfer offset mismatch');
