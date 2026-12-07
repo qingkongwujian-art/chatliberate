@@ -36,7 +36,7 @@
 
 只有全部工作区、索引对账、聊天和附件都通过的全范围运行，才会更新 `latest-success.json`。部分成功、附件下载失败、身份不符或索引不完整会保留已保存的有效数据并明确标为 partial/failed；此时不要当作完整成功。附件若被服务器永久拒绝（404/410），会记录为 `unavailable` 并在报告中列出，但不会阻塞完整成功。`status.json` 是最近状态，日志不含标题、正文、令牌或 URL。
 
-首次初始化仓库（`repository/schema.json` 尚不存在）时会自动执行一次旧数据导入：`runs/` 与 `repository/imports/*.zip` 经校验后以只读方式导入仓库（可信数据才导入，源文件哈希不变，重复导入幂等）；导入失败只记录日志，不会阻塞新的备份。旧目录本身从不删除或改写。日常运行不生成 `runs/`、`conversations.json` 聚合文件或 ZIP；ZIP 仅在设置页按需导出到 `<root>/exports/`。
+首次初始化仓库（`repository/schema.json` 尚不存在）时会自动执行一次**有上限**的旧数据导入：只导入 `<root>/latest-success.json` 指向的那一次运行（`runDir` 目录名，缺失时退回最新的 `runs/` 目录）以及 `repository/imports/*.zip`，其余旧运行只记录延迟数量，留给显式 `repo-import`；导入经校验后以只读方式进行（可信数据才导入，源文件哈希不变，重复导入幂等）；导入失败只记录日志，不会阻塞新的备份。显式 `repo-import` 会扫描全部旧 `runs/`（可用 `runIds`/`runPaths` 收窄）。旧目录本身从不删除或改写。日常运行不生成 `runs/`、`conversations.json` 聚合文件或 ZIP；ZIP 仅在设置页按需导出到 `<root>/exports/`。
 
 ## 首次使用：在当前 Edge 中完成
 

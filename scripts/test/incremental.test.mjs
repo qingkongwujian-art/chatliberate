@@ -693,3 +693,122 @@ test('enroll is refused while a repository run is active', async t => {
   assert.throws(() => host.handle({ op: 'enroll', email: 'other@example.invalid', confirmEmail: 'other@example.invalid' }), /already running/i);
   host.handle({ op: 'abort', reason: 'test cleanup' });
 });
+
+test('an incomplete index does not write a false listing race, so the next run skips everything', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  const items = [
+    listing('conv-a', { title: 'A', updateTime: 1700000100 }),
+    listing('conv-b', { title: 'B', updateTime: 1700000200 }),
+  ];
+  const payloads = new Map([
+    ['conv-a', conversation('conv-a', { title: 'A', update_time: 1700000100 })],
+    ['conv-b', conversation('conv-b', { title: 'B', update_time: 1700000200 })],
+  ]);
+  // Production case: one index page/workspace failed, so the index ended
+  // incomplete, yet every fetched detail matched its own listing exactly.
+  page(host, 'personal', items, { done: true, complete: false, errors: [{ category: 'index', message: 'projects page failed' }] });
+  const planned = planAll(host, 'personal');
+  assert.deepEqual(planned.items.map(item => [item.id, item.reason]), [['conv-b', 'new'], ['conv-a', 'new']]);
+  for (const item of planned.items) commit(host, 'personal', payloads.get(item.id), item.summary);
+  // Trust comes from comparing the detail with its listing, not from global
+  // index completeness.
+  assert.deepEqual(readMeta(root, 'conv-a').freshness, { trusted: true, reason: 'index-verified' });
+  assert.deepEqual(readMeta(root, 'conv-b').freshness, { trusted: true, reason: 'index-verified' });
+  assert.equal(finish(host, 'personal').state, 'partial', 'an incomplete index still keeps the run partial');
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'partial');
+
+  const second = new BackupHost(root);
+  begin(second);
+  page(second, 'personal', items, { done: true, complete: true });
+  assert.deepEqual(planAll(second, 'personal').items, [], 'matches written under an incomplete index must stay trusted');
+  const secondFinish = finish(second, 'personal');
+  assert.equal(secondFinish.state, 'complete');
+  assert.equal(secondFinish.counts.requests.detail, 0, 'the second run must not re-fetch details');
+  assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
+});
+
+test('a false listing race written by an older build is repaired once and never re-fetched', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  const items = [
+    listing('conv-a', { title: 'A', updateTime: 1700000100 }),
+    listing('conv-b', { title: 'B', updateTime: 1700000200 }),
+  ];
+  run(host, 'personal', items, new Map([
+    ['conv-a', conversation('conv-a', { title: 'A', update_time: 1700000100 })],
+    ['conv-b', conversation('conv-b', { title: 'B', update_time: 1700000200 })],
+  ]));
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+
+  // Reproduce the durable state the buggy build left behind: a complete,
+  // self-consistent snapshot wrongly marked as raced.
+  for (const id of ['conv-a', 'conv-b']) {
+    const meta = readMeta(root, id);
+    fs.writeFileSync(
+      path.join(scopePath(root), 'conversations', id, 'meta.json'),
+      JSON.stringify({ ...meta, freshness: { trusted: false, reason: 'listing-race' } }),
+    );
+  }
+
+  const second = new BackupHost(root);
+  begin(second);
+  page(second, 'personal', items, { done: true, complete: true });
+  assert.deepEqual(planAll(second, 'personal').items, [], 'the false race is repaired instead of re-planned');
+  assert.deepEqual(readMeta(root, 'conv-a').freshness, { trusted: true, reason: 'verified-repaired' }, 'the repair is persisted');
+  const inventory = second.handle({ op: 'inventory', email: EMAIL, workspaceId: 'personal' });
+  assert.equal(inventory.items.find(item => item.id === 'conv-a').freshnessTrusted, true, 'inventory reflects the repair without a rebuild');
+  const secondFinish = finish(second, 'personal');
+  assert.equal(secondFinish.state, 'complete');
+  assert.equal(secondFinish.counts.requests.detail, 0);
+  assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
+
+  // Idempotent: a third run must not need another repair or any detail request.
+  const third = new BackupHost(root);
+  begin(third);
+  page(third, 'personal', items, { done: true, complete: true });
+  assert.deepEqual(planAll(third, 'personal').items, []);
+  assert.equal(readMeta(root, 'conv-a').freshness.trusted, true, 'trust survives later reconciliation');
+  assert.equal(finish(third, 'personal').counts.requests.detail, 0);
+  third.handle({ op: 'abort', reason: 'test cleanup' });
+});
+
+test('status reports current/total from the workspace index on the first and a fully skipped run', async t => {
+  const root = tempRoot(t);
+  const statusFile = path.join(root, 'status.json');
+  const readStatus = () => JSON.parse(fs.readFileSync(statusFile, 'utf8'));
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  const items = [];
+  const payloads = new Map();
+  for (let i = 0; i < 93; i += 1) {
+    const id = `conv-${String(i).padStart(3, '0')}`;
+    const updateTime = 1700000000 + i;
+    items.push(listing(id, { title: `Conversation ${i}`, updateTime }));
+    payloads.set(id, conversation(id, { title: `Conversation ${i}`, update_time: updateTime }));
+  }
+  page(host, 'personal', items, { done: true, complete: true });
+  const planned = planAll(host, 'personal');
+  assert.equal(readStatus().total, 93, 'the plan publishes the denominator');
+  for (const item of planned.items) commit(host, 'personal', payloads.get(item.id), item.summary);
+  host.handle({ op: 'progress', phase: 'downloading', current: 93 });
+  assert.deepEqual([readStatus().current, readStatus().total], [93, 93], 'progress must not wipe the denominator');
+  assert.equal(finish(host, 'personal').state, 'complete');
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+  assert.deepEqual([readStatus().current, readStatus().total], [93, 93], 'the first run reports 93/93');
+
+  const second = new BackupHost(root);
+  begin(second);
+  page(second, 'personal', items, { done: true, complete: true });
+  planAll(second, 'personal');
+  assert.equal(readStatus().total, 93, 'an unchanged run still knows its total');
+  const secondFinish = finish(second, 'personal');
+  assert.equal(secondFinish.counts.requests.detail, 0);
+  assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
+  assert.deepEqual([readStatus().current, readStatus().total], [93, 93], 'the skipped run reports 93/93');
+});

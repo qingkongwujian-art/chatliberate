@@ -105,6 +105,43 @@ export class BackupHost {
       };
     });
   }
+  // Status needs a denominator: the workspace index is exactly the work this
+  // run can see. `current` is the durable conversation count (cloud-missing
+  // snapshots included), so a fully skipped second run still reports 93/93.
+  repoTotals(run) {
+    let total = 0;
+    let current = 0;
+    for (const account of run.accounts) {
+      total += run.scopes.get(account.id)?.index?.size ?? 0;
+      try { current += this.repository.conversationCount(run.email, account.id); } catch { /* unreadable scope */ }
+    }
+    if (!total) total = current;
+    return { current, total: Math.max(total, current) };
+  }
+  // The bounded first-run migration imports the run named by
+  // `<root>/latest-success.json` (or the newest run directory when that pointer
+  // is missing or stale); older runs are deferred to an explicit `repo-import`.
+  legacyRunHint() {
+    const runsDir = path.join(this.root, 'runs');
+    let runs = [];
+    try {
+      runs = fs.readdirSync(runsDir)
+        .filter(name => {
+          if (typeof name !== 'string' || !/^[a-zA-Z0-9._-]{1,180}$/.test(name)) return false;
+          try { return fs.lstatSync(path.join(runsDir, name)).isDirectory(); } catch { return false; }
+        })
+        .sort();
+    } catch { /* no legacy runs at all */ }
+    const newest = runs[runs.length - 1];
+    try {
+      const pointer = json(path.join(this.root, 'latest-success.json'));
+      if (pointer && typeof pointer.runDir === 'string' && pointer.runDir.trim()) {
+        const name = path.basename(path.resolve(pointer.runDir.trim()));
+        if (runs.includes(name)) return name;
+      }
+    } catch { /* unreadable pointer falls back to the newest run */ }
+    return newest;
+  }
   // Take the reclaim guard (a directory) so lock creation and stale-lock
   // reclamation are serialized: two processes can never both inspect the pid,
   // both unlink, and both create. A crashed holder leaves only a directory,
@@ -291,8 +328,12 @@ export class BackupHost {
         this.repository.recoverAll();
         if (firstRun) {
           try {
-            const imported = this.repository.importLegacy({ email: m.email.trim() });
-            this.log('repository-imported-auto', { imported: imported.imported, skipped: imported.skipped, quarantine: imported.quarantine.length });
+            // Only the referenced run (or the newest one) is migrated here: a
+            // 160-run history must not stall repository initialization. The
+            // remaining runs stay available to the explicit `repo-import` op.
+            const hint = this.legacyRunHint();
+            const imported = this.repository.importLegacy({ email: m.email.trim(), runIds: hint ? [hint] : [] });
+            this.log('repository-imported-auto', { imported: imported.imported, skipped: imported.skipped, quarantine: imported.quarantine.length, deferred: imported.deferred, run: hint ?? null });
           } catch (error) {
             this.log('repository-import-failed-auto', { error: sanitizeMessage(error) });
           }
@@ -332,7 +373,7 @@ export class BackupHost {
           transfers: new Map(),
           sharedErrors: [],
         };
-        this.status('running', { runId, phase: 'repository', fullRange: options.forceCurrent !== true, slot: dueSlot(new Date(this.repoRun.startedAt), c) });
+        this.status('running', { runId, phase: 'repository', current: 0, total: null, fullRange: options.forceCurrent !== true, slot: dueSlot(new Date(this.repoRun.startedAt), c) });
         this.log('repository-started', { runId, workspaceCount: m.accounts.length });
         return { runId, repositoryRoot: this.repository.dir, scopes: [...scopes.keys()].map(workspaceId => ({ workspaceId })) };
       } catch (error) {
@@ -357,8 +398,12 @@ export class BackupHost {
         const result = repository.importLegacy({
           email: c.expectedEmail.trim(),
           zipMappings: Array.isArray(m.zipMappings) ? m.zipMappings : [],
+          // An explicit import scans every legacy run by default; a caller may
+          // narrow it to specific runs (the first-run migration does this).
+          ...(Array.isArray(m.runIds) ? { runIds: m.runIds } : {}),
+          ...(Array.isArray(m.runPaths) ? { runPaths: m.runPaths } : {}),
         });
-        this.log('repository-imported', { imported: result.imported, skipped: result.skipped, quarantine: result.quarantine.length });
+        this.log('repository-imported', { imported: result.imported, skipped: result.skipped, quarantine: result.quarantine.length, deferred: result.deferred });
         return result;
       } finally {
         this.releaseLock();
@@ -382,8 +427,18 @@ export class BackupHost {
       }
     }
     if (m.op === 'progress' && this.repoRun) {
-      // Structural progress only: no titles, chat text, tokens or URLs.
-      this.status('running', { runId: this.repoRun.runId, phase: m.phase, current: m.current ?? null, total: m.total ?? null });
+      // Structural progress only: no titles, chat text, tokens or URLs. Progress
+      // messages do not know the run total, so keep the index-derived total
+      // instead of resetting the status line to `current / null`.
+      const totals = this.repoTotals(this.repoRun);
+      const current = typeof m.current === 'number' ? m.current : null;
+      const total = typeof m.total === 'number' ? m.total : totals.total;
+      this.status('running', {
+        runId: this.repoRun.runId,
+        phase: m.phase,
+        current,
+        total: typeof current === 'number' ? Math.max(total, current) : total,
+      });
       return { ok: true };
     }
     if (m.op === 'inventory') {
@@ -473,6 +528,9 @@ export class BackupHost {
       }
       const offset = Number.isInteger(m.offset) && m.offset >= 0 ? m.offset : 0;
       const limit = Number.isInteger(m.limit) && m.limit > 0 && m.limit <= 200 ? m.limit : 200;
+      // The plan gives the run a denominator before the first item completes.
+      const totals = this.repoTotals(run);
+      this.status('running', { runId: run.runId, phase: 'planning', current: totals.current, total: totals.total });
       const items = ws.plan.items.slice(offset, offset + limit);
       const nextOffset = offset + items.length < ws.plan.items.length ? offset + items.length : null;
       return { items, nextOffset, indexComplete: ws.indexComplete };
@@ -533,9 +591,14 @@ export class BackupHost {
       try { raw = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, '')); } catch { raw = null; }
       const rawUpdate = typeof raw?.update_time === 'number' ? raw.update_time : null;
       const rawTitle = typeof raw?.title === 'string' ? raw.title : null;
-      const agreed = ws.indexDone && ws.indexComplete && rawUpdate !== null && rawUpdate === summary.updateTime && rawTitle === (summary.title ?? null);
-      // Legacy clients never published an index; leave the default pending state.
-      const freshness = ws.indexDone
+      // Freshness is decided by comparing the fetched detail with the listing
+      // that triggered the fetch, exactly as the spec states. A globally
+      // incomplete index does not invalidate the listings it did return: the
+      // old index-completeness gate falsely marked whole runs as raced.
+      const hasSummary = summary.updateTime !== null || summary.title !== null;
+      const agreed = rawUpdate !== null && rawUpdate === summary.updateTime && rawTitle === (summary.title ?? null);
+      // Clients that never published any listing keep the default pending state.
+      const freshness = hasSummary
         ? (agreed ? { trusted: true, reason: 'index-verified' } : { trusted: false, reason: 'listing-race' })
         : undefined;
       const isNew = !this.repository.readMeta(run.email, workspaceId, id);
@@ -684,6 +747,8 @@ export class BackupHost {
       const sharedErrors = [...run.sharedErrors];
       if (overlaps.length) sharedErrors.push({ category: 'workspace-overlap', message: `${overlaps.length} conversation ids appear in more than one workspace` });
       const scopes = this.scopeReports(run);
+      // The durable totals are the same on a first and a fully skipped run.
+      const totals = this.repoTotals(run);
       const state = sharedErrors.length || scopes.some(s => s.state !== 'complete') ? 'partial' : 'complete';
       // Per-run result and full-range scheduling success are distinct: only a
       // complete full-range run (including a no-op) may satisfy a slot.
@@ -700,7 +765,8 @@ export class BackupHost {
         phase: state,
         fullRange,
         slot,
-        current: scopes.reduce((n, s) => n + s.conversationCount, 0),
+        current: totals.current,
+        total: totals.total,
         problem: state === 'complete' ? null : 'Some scopes did not complete; see the repository report',
       };
       if (state === 'complete' && fullRange) {

@@ -75,7 +75,7 @@ function statusFixture(overrides={}){
 
 function flush(){return new Promise(resolve=>setImmediate(resolve));}
 
-function optionsHarness({status=statusFixture(),identity={email:'fixture@example.invalid'},current={id:'conv-current'},exportResult={exports:[{workspaceId:'personal',state:'complete',conversations:5,files:2,missing:0,cloudMissing:1,bytes:1234,path:'D:/TestRoot/repository/exports/export.zip'}]}}={}){
+function optionsHarness({status=statusFixture(),identity={email:'fixture@example.invalid'},current={id:'conv-current'},exportResult={exports:[{workspaceId:'personal',state:'complete',conversations:5,files:2,missing:0,cloudMissing:1,bytes:1234,path:'D:/TestRoot/repository/exports/export.zip'}]},timers=null,runResult={state:'complete'},onRun=null}={}){
   const document=fakeDocument();
   const calls=[];
   const reply=result=>Promise.resolve({ok:true,result});
@@ -84,27 +84,48 @@ function optionsHarness({status=statusFixture(),identity={email:'fixture@example
     if(message.op==='status')return reply(status);
     if(message.op==='identity')return reply(identity);
     if(message.op==='current-conversation')return current.ok===false?{ok:false,error:current.error}:reply({id:current.id});
-    if(message.op==='run')return reply({state:'complete'});
+    if(message.op==='run'){if(onRun)onRun();return reply(runResult);}
     if(message.op==='export')return reply(exportResult);
     if(message.op==='enroll'||message.op==='settings'||message.op==='catchup'||message.op==='diagnostics')return reply(status);
     return reply({});
   }}};
-  vm.runInNewContext(optionsSource,{document,chrome,setInterval:()=>0,clearInterval:()=>{},console,JSON,Number,String,Array,Date});
-  return {document,calls};
+  // Tests that need to observe the poll can pass an array; other tests keep the
+  // inert timers so the module never schedules real work.
+  const setIntervalImpl=timers? (fn,ms)=>{timers.push({id:timers.length+1,fn,ms});return timers.length;} : (()=>0);
+  const clearIntervalImpl=timers? id=>{const entry=timers.find(item=>item.id===id);if(entry)entry.cleared=true;} : (()=>{});
+  vm.runInNewContext(optionsSource,{document,chrome,setInterval:setIntervalImpl,clearInterval:clearIntervalImpl,console,JSON,Number,String,Array,Date});
+  return {document,calls,timers};
 }
 
-function backgroundHarness({tabs=[],sendMessage=async()=>{throw new Error('Could not establish connection. Receiving end does not exist.');}}={}){
-  const listeners=[],queryCalls=[],sent=[];
+function backgroundHarness({tabs=[],sendMessage=async()=>{throw new Error('Could not establish connection. Receiving end does not exist.');},nativeHandler=null,chat=false}={}){
+  const listeners=[],queryCalls=[],sent=[],nativeOps=[],stored={};
   const chrome={
-    runtime:{getURL:value=>'chrome-extension://test/'+value,connectNative:()=>{throw new Error('native messaging is not expected');},onStartup:{addListener(){}},onInstalled:{addListener(){}},onMessage:{addListener:fn=>listeners.push(fn)}},
+    runtime:{getURL:value=>'chrome-extension://test/'+value,connectNative:()=>{
+      if(!nativeHandler)throw new Error('native messaging is not expected');
+      const portListeners=[];
+      return {
+        onMessage:{addListener:fn=>portListeners.push(fn)},
+        onDisconnect:{addListener(){}},
+        postMessage(message){
+          nativeOps.push(message.op);
+          const base={id:message.requestId};
+          try{const result=nativeHandler(message);for(const fn of portListeners)fn({...base,ok:true,result});}
+          catch(error){for(const fn of portListeners)fn({...base,ok:false,error:error.message});}
+        },
+        disconnect(){},
+      };
+    },onStartup:{addListener(){}},onInstalled:{addListener(){}},onMessage:{addListener:fn=>listeners.push(fn)}},
     alarms:{onAlarm:{addListener(){}},async create(){},async getAll(){return[]},async clear(){}},
     action:{onClicked:{addListener(){}},async setBadgeText(){}},
-    storage:{local:{async get(){return{}},async set(){}}},
-    tabs:{async query(query){queryCalls.push(JSON.parse(JSON.stringify(query)));return tabs;},async sendMessage(id,message){sent.push({id,message});return sendMessage(id,message);},async create(){throw new Error('current-conversation must not open a tab');},async get(){throw new Error('not expected');},async remove(){}},
+    storage:{local:{
+      async get(keys){const out={};for(const key of keys)if(key in stored)out[key]=stored[key];return out;},
+      async set(values){Object.assign(stored,values);},
+    }},
+    tabs:{async query(query){queryCalls.push(JSON.parse(JSON.stringify(query)));return tabs;},async sendMessage(id,message){sent.push({id,message});return sendMessage(id,message);},async create(){if(!chat)throw new Error('current-conversation must not open a tab');return {id:5};},async get(){if(!chat)throw new Error('not expected');return {status:'complete'};},async remove(){}},
   };
   const context={chrome,nextRun,shouldRun,scheduleTimes,Map,Set,Date,Promise,setTimeout,clearTimeout,console,Number,String,Array,Object,Error};
   vm.runInNewContext(backgroundSource+'\nglobalThis.setRunBackup=fn=>{runBackup=fn;};',context);
-  return {listeners,queryCalls,sent,setRunBackup:fn=>context.setRunBackup(fn)};
+  return {listeners,queryCalls,sent,nativeOps,stored,setRunBackup:fn=>context.setRunBackup(fn)};
 }
 
 function uiRequest(listener,message,sender={url:'chrome-extension://test/options.html'}){
@@ -210,11 +231,73 @@ test('the background finds the current conversation on a chat tab, skipping tabs
   assert.match(missing.error,/未找到当前 ChatGPT 对话/);
 });
 
-test('the background forwards run options to the same engine entry point',async()=>{
+test('the background starts the run detached with the same options and answers before it finishes',async()=>{
   const harness=backgroundHarness();
-  harness.setRunBackup((trigger,options)=>({trigger,options}));
+  let started=null;
+  harness.setRunBackup((trigger,options)=>{started={trigger,options};return Promise.resolve({});});
   const response=await uiRequest(harness.listeners[0],{type:'backup-ui',op:'run',options:{forceAll:true}});
-  assert.deepEqual(response,{ok:true,result:{trigger:'manual',options:{forceAll:true}}});
+  assert.deepEqual(response,{ok:true,result:{started:true}},'the UI is answered immediately, not after the backup');
+  await flush();
+  assert.deepEqual(started,{trigger:'manual',options:{forceAll:true}},'the engine entry point receives the same options');
+  assert.deepEqual(harness.nativeOps,[],'the detached handler does not touch the host connection');
+});
+
+test('the background answers the run request while the backup promise is still pending',async()=>{
+  const harness=backgroundHarness();
+  let release=null;
+  harness.setRunBackup(()=>new Promise(resolve=>{release=resolve;}));
+  const response=await uiRequest(harness.listeners[0],{type:'backup-ui',op:'run'});
+  assert.deepEqual(response,{ok:true,result:{started:true}},'a long backup does not hold the message channel open');
+  assert.equal(typeof release,'function','the run started without being awaited');
+  release({ok:true});
+  await flush();
+});
+
+test('a failing detached run records lastError and is visible through status without an unhandled rejection',async t=>{
+  const rejections=[];
+  const onRejection=reason=>rejections.push(reason);
+  process.on('unhandledRejection',onRejection);
+  t.after(()=>process.off('unhandledRejection',onRejection));
+  const harness=backgroundHarness({
+    chat:true,
+    nativeHandler:message=>{
+      if(message.op==='config')return {enabled:false,times:[],expectedEmail:'person@example.invalid',status:{state:'running'}};
+      return {state:'acknowledged'};
+    },
+    sendMessage:async(id,message)=>{
+      if(message.type==='backup-identity')return {ok:true,email:'person@example.invalid'};
+      if(message.type==='backup-run')return {ok:false,error:'Listener channel closed' };
+      throw new Error('unexpected message '+message.type);
+    },
+  });
+  const response=await uiRequest(harness.listeners[0],{type:'backup-ui',op:'run'});
+  assert.deepEqual(response,{ok:true,result:{started:true}});
+  for(let i=0;i<8;i++)await flush();
+  assert.match(String(harness.stored.lastError),/Listener channel closed/,'the failure survives the detached run');
+  assert.ok(harness.nativeOps.includes('run-error'),'the host is told the run failed');
+  const status=await uiRequest(harness.listeners[0],{type:'backup-ui',op:'status'});
+  assert.equal(status.ok,true);
+  assert.equal(status.result.running,false,'the run no longer reports as running');
+  assert.match(status.result.lastError,/Listener channel closed/,'the options page can surface the failure');
+  assert.deepEqual(rejections,[],'the detached run never leaks an unhandled rejection');
+});
+
+test('the options page starts a run without waiting, keeps run disabled and polls status every two seconds',async()=>{
+  const status=statusFixture();
+  const timers=[];
+  const {document,timers:registered}=optionsHarness({
+    status,
+    timers,
+    runResult:{started:true},
+    onRun:()=>{status.running=true;status.status={...status.status,state:'running',phase:'repository',current:0,total:null};},
+  });
+  await flush();
+  assert.deepEqual(registered.map(item=>item.ms),[5000],'an idle page only has the slow refresh');
+  await document.elements.run.onclick();
+  assert.ok(registered.some(item=>item.ms===2000),'a running backup adds the two second poll');
+  assert.equal(document.elements.run.disabled,true,'run stays disabled while the host reports running');
+  assert.match(document.elements.message.textContent,/后台启动/);
+  assert.ok(registered.some(item=>item.ms===2000&&item.cleared!==true));
 });
 
 test('the content script identifies /c/ and project /c/ paths and rejects non-conversation pages',async()=>{

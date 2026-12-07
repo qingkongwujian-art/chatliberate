@@ -149,7 +149,16 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
         }
         throw new Error('未找到当前 ChatGPT 对话；请先打开要强制备份的对话再重试');
       }
-      if(message.op==='run') return runBackup('manual',message.options);
+      // The options page must not hold a message channel open for the whole
+      // run: Chrome closes it after a few minutes (MV3), aborting the UI. Start
+      // the run detached and let the page poll `status` instead. runBackup
+      // already persists errors to lastError/badge, so swallowing the rejection
+      // only prevents an unhandled promise.
+      if(message.op==='run') {
+        if(running) throw new Error('Backup already running');
+        runBackup('manual',message.options).catch(()=>{});
+        return {started:true};
+      }
       if(message.op==='catchup') {
         await chrome.storage.local.set({lastAttempt:0});
         await chrome.alarms.create('backup-catchup',{when:Date.now()+5000,periodInMinutes:5});
