@@ -38,6 +38,6 @@ Validation run:
 - isolated `npm run build:backup` with temporary `CHATLIBERATE_BACKUP_ROOT` and `CHATLIBERATE_EXTENSION_DIR` — exit 0; bundled `content.js`/`background.js` and `build-info.json` produced.
 
 Not executed / not claimed:
-- Real Edge controlled acceptance for new, continue, edit, rename, branch, archive, project move, and unknown-refresh behavior has **not** been run. It requires explicit user authorization and writes to real ChatGPT data.
+- Real Edge controlled acceptance for new, continue, edit, rename, branch, archive, project move, and unknown-refresh behavior has **not** been run. It requires an authenticated real ChatGPT session; the authorized live attempt on 2026-12-07 stopped before `repo-begin` because `/api/auth/session` returned `{}` (`No access token in session. Refresh chatgpt.com and try again.`). No repository was created and no chat data was written by the new engine.
 - No live ChatGPT account, real workspace cookie switching, or real attachment origin was exercised; all engine behavior above is mock/VM/Node-seam evidence only.
-- Consequently this ticket is **not resolved**; the Edge acceptance criterion remains unchecked pending authorization and a real controlled run.
+- Consequently this ticket is **not resolved**; the Edge acceptance criterion remains unchecked pending a logged-in real controlled run after the account is signed in again.

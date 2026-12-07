@@ -70,6 +70,7 @@
 
 ### 未执行项（不得视为已验收）
 
+- 2026-12-07 授权实机尝试：已执行生产升级快照（`setup/upgrades/2026-12-07T10-39-32-928Z`，7 文件，扩展 ID 保持不变），并用合并后的 `feat/incremental-backup` 构建/重载 Edge；但真实 ChatGPT 会话已退出登录，`/api/auth/session` 返回 `{}`，两次自动尝试均在 `repo-begin` 前失败：`No access token in session. Refresh chatgpt.com and try again.`。因此仓库迁移、真实手动/自动补跑、T21/T22 计数对照、中断恢复、UI 实机均未执行；`repository/` 未创建，未写入任何聊天数据。需要用户先在 Edge 的 `chatgpt.com` 重新登录后再继续。
 - T20：真实 Windows/Edge 原地升级；升级后扩展 ID、`edge://extensions/` 安装路径、native 注册、账号绑定、两次定时与旧 `runs/` 的实际保留核对；真实手动备份与至少一次真实自动/补跑；中断恢复。
 - T21：真实会话列表对新增、继续、编辑、分支、标题、归档、项目移动的 metadata 差异逐类取证；Memory/Custom Instructions 的真实可用性检查与保守降级披露。
 - T22：真实同 scope/同选项/可比数据量的旧全量与新增量耗时、index/detail/attachment/auxiliary HTTP 计数、变化量与失败对照。
