@@ -277,11 +277,12 @@ test('a snapshot path that resolves outside the root through a link is refused',
   assert.deepEqual(fs.readdirSync(outside), [], 'nothing is written outside the backup root');
 });
 
-test('ticket 12 stays claimed while live acceptance remains unexecuted', () => {
+test('ticket 12 is resolved with live evidence for T20-T22', () => {
   const ticket = fs.readFileSync(ticketFile, 'utf8');
-  assert.match(ticket, /^\*\*Status:\*\* claimed$/m);
-  assert.doesNotMatch(ticket, /^\*\*Status:\*\* resolved$/m);
+  assert.match(ticket, /^\*\*Status:\*\* resolved$/m);
+  assert.doesNotMatch(ticket, /^\*\*Status:\*\* claimed$/m);
   assert.match(ticket, /T20/);
   assert.match(ticket, /T21/);
   assert.match(ticket, /T22/);
+  assert.match(ticket, /实机通过/, 'resolved status must be backed by live evidence');
 });

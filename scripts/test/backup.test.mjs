@@ -345,28 +345,44 @@ test('force all bypasses freshness for every conversation but reuses healthy att
   assert.equal(personal.counts.attachmentsDownloaded,0,'healthy attachments are not downloaded again');
 });
 
-test('force current without an id, an absent id or an id in two scopes fails clearly and records no success',async t=>{
+test('force current without an id is rejected; an absent or ambiguous id finishes as partial but preserves completed work',async t=>{
+  // No usable id at all is a client error: nothing has started yet.
   const missingOption=await simulate(t);
   const rejected=await missingOption.run('manual',{forceCurrent:true});
   assert.equal(rejected.ok,false);
   assert.match(rejected.error,/有效的对话 ID/);
   assert.equal(fs.existsSync(path.join(missingOption.root,'latest-success.json')),false);
 
+  // Zero scopes: the scan still backed everything up. The run must finish and
+  // report the force-current failure as a run-level partial error, not abort.
   const absent=await simulate(t);
   const notFound=await absent.run('manual',{forceCurrent:true,forceConversationIds:['not-in-any-scope']});
-  assert.equal(notFound.ok,false);
-  assert.match(notFound.error,/不在任何可访问的备份范围/);
-  assert.equal(fs.existsSync(path.join(absent.root,'latest-success.json')),false);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(absent.root,'status.json'))).lastSuccessAt,undefined);
+  assert.equal(notFound.ok,true,'the completed scan must not be discarded by a force-current scope error');
+  assert.equal(notFound.result.state,'partial');
+  assert.match(notFound.result.forceCurrentError,/不在任何可访问的备份范围/);
+  assert.equal(fs.existsSync(path.join(absent.root,'latest-success.json')),false,'a partial run never moves the full-range pointer');
+  const absentStatus=JSON.parse(fs.readFileSync(path.join(absent.root,'status.json')));
+  assert.equal(absentStatus.state,'partial');
+  assert.equal(absentStatus.lastSuccessAt,undefined);
+  const absentReport=JSON.parse(fs.readFileSync(absentStatus.reportPath));
+  assert.equal(absentReport.state,'partial');
+  assert.ok(absentReport.errors.some(error=>error.category==='force-current'&&/不在任何可访问的备份范围/.test(error.message)));
+  assert.ok(fs.existsSync(path.join(scopePath(absent.root),'conversations','ordinary','raw.json')),'completed conversation snapshots stay durably committed');
 
+  // More than one scope: same partial outcome with the ambiguity message.
   const ambiguousState=freshState();
   ambiguousState.workspaces.team.ordinary=[listing('ordinary',{title:'Ordinary in team',updateTime:1700000100})];
   const ambiguous=await simulate(t,{state:ambiguousState});
   const multiple=await ambiguous.run('manual',{forceCurrent:true,forceConversationIds:['ordinary']});
-  assert.equal(multiple.ok,false);
-  assert.match(multiple.error,/同时属于多个备份范围/);
+  assert.equal(multiple.ok,true);
+  assert.equal(multiple.result.state,'partial');
+  assert.match(multiple.result.forceCurrentError,/同时属于多个备份范围/);
   assert.equal(fs.existsSync(path.join(ambiguous.root,'latest-success.json')),false);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(ambiguous.root,'status.json'))).lastSuccessAt,undefined);
+  const multipleStatus=JSON.parse(fs.readFileSync(path.join(ambiguous.root,'status.json')));
+  assert.equal(multipleStatus.state,'partial');
+  assert.equal(multipleStatus.lastSuccessAt,undefined);
+  const multipleReport=JSON.parse(fs.readFileSync(multipleStatus.reportPath));
+  assert.ok(multipleReport.errors.some(error=>error.category==='force-current'&&/同时属于多个备份范围/.test(error.message)));
 });
 
 test('429 honors Retry-After but caps the wait; fallback backoff is bounded; auth/404 stay classified',async t=>{

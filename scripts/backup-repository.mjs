@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { unzipSync, zipSync } from 'fflate';
 import {
   extractFileReferences,
@@ -12,6 +13,7 @@ import {
   buildExportIndexMarkdown,
   toOpenAIExportFormat,
 } from '../packages/core/dist/index.js';
+import { fileExtension, safeJoin as resolveWithin, segment } from './backup-shared.mjs';
 
 export const SCHEMA_VERSION = 1;
 const SAFE = /^[a-zA-Z0-9_-]{1,180}$/;
@@ -19,22 +21,24 @@ const TEMP_SUFFIX = '.tmp';
 const IMPORT_SCHEMA_VERSION = 1;
 const ZIP_LIMITS = { entryBytes: 50 * 1024 * 1024, totalBytes: 500 * 1024 * 1024, entries: 10000 };
 
-function segment(value) {
-  if (typeof value !== 'string' || !SAFE.test(value)) throw new Error('Unsafe or missing identifier');
-  return value;
-}
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
-}
-function resolveWithin(base, ...parts) {
-  const root = path.resolve(base);
-  const target = path.resolve(root, ...parts);
-  if (!target.startsWith(root + path.sep)) throw new Error('Unsafe repository path');
-  return target;
 }
 export const accountKey = (email) => createHash('sha256').update(String(email).trim().toLowerCase()).digest('hex').slice(0, 24);
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+// Streaming file hash: large attachments are never held in memory just to
+// decide whether a replaced payload needs quarantining.
+function fileSha256(file) {
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(1024 * 1024);
+  const fd = fs.openSync(file, 'r');
+  try {
+    let read;
+    while ((read = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, read));
+  } finally { fs.closeSync(fd); }
+  return hash.digest('hex');
+}
 const sanitizeFailure = (value) => String(value ?? 'attachment transfer failed').replace(/https?:\/\/[^\s"']+/gi, '[url]').slice(0, 300);
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -79,12 +83,6 @@ function fingerprintTree(baseDir) {
   };
   walk('');
   return hash.digest('hex');
-}
-
-function fileExtension(meta = {}) {
-  const ext = meta.fileName ? path.extname(meta.fileName) : '';
-  if (/^\.[a-zA-Z0-9]{1,16}$/.test(ext)) return ext;
-  return ({ 'image/jpeg': '.jpeg', 'image/jpg': '.jpeg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[meta.contentType?.split(';')[0].trim()] || '';
 }
 
 // Entry name of an attachment inside an export ZIP: `<fileId><ext>`. The
@@ -133,6 +131,38 @@ function fsyncDir(dir) {
 function safeReaddir(dir) {
   try { return fs.readdirSync(dir, { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+}
+
+// A reconcile that sees the same listing, freshness and cloud state must not
+// rewrite meta/catalog just to refresh seenAt/updatedAt or to add listing
+// fields that do not affect reuse. Those fields describe when the scan
+// happened, not a durable change to the snapshot.
+function reconcileMetaFingerprint(meta) {
+  const listing = meta?.listing && typeof meta.listing === 'object' ? meta.listing : {};
+  return {
+    listing: {
+      updateTime: listing.updateTime ?? null,
+      title: listing.title ?? null,
+      archived: listing.archived === true,
+      projectId: listing.projectId ?? null,
+      projectName: listing.projectName ?? null,
+      hash: typeof listing.hash === 'string' ? listing.hash : null,
+    },
+    freshness: {
+      trusted: meta?.freshness?.trusted === true,
+      reason: typeof meta?.freshness?.reason === 'string' ? meta.freshness.reason : null,
+    },
+    cloudMissing: meta?.cloudMissing && typeof meta.cloudMissing === 'object',
+    snapshot: {
+      valid: meta?.snapshot?.valid === true,
+      sha256: typeof meta?.snapshot?.sha256 === 'string' ? meta.snapshot.sha256 : null,
+      bytes: Number.isInteger(meta?.snapshot?.bytes) ? meta.snapshot.bytes : null,
+    },
+    markdownPath: typeof meta?.markdown?.path === 'string' ? meta.markdown.path : null,
+  };
+}
+function reconcileMetaChanged(previous, next) {
+  return !isDeepStrictEqual(reconcileMetaFingerprint(previous), reconcileMetaFingerprint(next));
 }
 
 export function listingHash(listing) {
@@ -359,7 +389,7 @@ export class BackupRepository {
   // Effective integrity state of one files.json entry. A `valid` entry is only
   // valid while the bytes on disk still match the recorded size/hash: presence
   // alone is not proof, and a same-size corruption must not stay reusable.
-  // The stat-size/mtime fast path avoids re-hashing untouched files.
+  // Every call re-hashes the bytes; size/mtime cannot prove unchanged content.
   fileState(scopeDir, entry) {
     if (!entry || typeof entry !== 'object') return 'missing';
     if (entry.state === 'failed') return 'failed';
@@ -535,6 +565,7 @@ export class BackupRepository {
     const catalog = this.readCatalog(scope);
     const now = new Date().toISOString();
     let cloudMissing = 0;
+    let catalogChanged = false;
     for (const entry of safeReaddir(conversationsDir)) {
       if (!entry.isDirectory() || entry.name.startsWith('.') || !SAFE.test(entry.name)) continue;
       const id = entry.name;
@@ -571,12 +602,20 @@ export class BackupRepository {
           updatedAt: now,
         };
       }
-      atomicWriteJson(resolveWithin(conversationsDir, id, 'meta.json'), next);
-      const item = this.inventoryItem(next, scope.dir, files);
-      if (item) catalog.conversations[id] = item;
-      else delete catalog.conversations[id];
+      const changed = reconcileMetaChanged(meta, next);
+      if (changed) atomicWriteJson(resolveWithin(conversationsDir, id, 'meta.json'), next);
+      const item = this.inventoryItem(changed ? next : meta, scope.dir, files);
+      if (item) {
+        if (!isDeepStrictEqual(catalog.conversations[id], item)) {
+          catalog.conversations[id] = item;
+          catalogChanged = true;
+        }
+      } else if (id in catalog.conversations) {
+        delete catalog.conversations[id];
+        catalogChanged = true;
+      }
     }
-    atomicWriteJson(resolveWithin(scope.dir, 'catalog.json'), catalog);
+    if (catalogChanged) atomicWriteJson(resolveWithin(scope.dir, 'catalog.json'), catalog);
     return { scanned, duplicates, cloudMissing, complete: true };
   }
 
@@ -1121,11 +1160,34 @@ export class BackupRepository {
     if (existing && existing.state === 'valid' && existing.sha256 === digest && existing.bytes === buffer.length && this.fileState(scope.dir, existing) === 'valid') {
       return { ...existing, reused: true };
     }
-    let previous = null;
-    if (fs.existsSync(target)) previous = fs.readFileSync(target);
+    // Quarantine/restore use file copies, never an in-memory previous payload:
+    // a 100 MB attachment must not double peak memory just to preserve old bytes.
+    let targetExists = false;
+    try { targetExists = fs.statSync(target).isFile(); } catch { /* missing target */ }
+    let quarantinePath = null;
+    let restorePath = null;
+    if (targetExists) {
+      const previousBytes = fs.statSync(target).size;
+      const previousSha = fileSha256(target);
+      if (!existing || existing.bytes !== previousBytes || existing.sha256 !== previousSha) {
+        // Never destroy replaced bytes: an overwritten corrupt/old payload is
+        // kept under files/.quarantine/ before the new bytes take its place.
+        try {
+          quarantinePath = resolveWithin(scope.dir, 'files', '.quarantine', `${id}-${Date.now()}-${randomBytes(4).toString('hex')}`);
+          fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
+          fs.copyFileSync(target, quarantinePath);
+        } catch { quarantinePath = null; /* best effort; the new commit is still valid */ }
+      } else {
+        restorePath = resolveWithin(scope.dir, 'files', `.restore-${id}-${process.pid}-${randomBytes(6).toString('hex')}`);
+        fs.copyFileSync(target, restorePath);
+      }
+    }
     const restorePrevious = () => {
       try {
-        if (previous !== null) atomicWrite(target, previous);
+        if (quarantinePath !== null) {
+          fs.copyFileSync(quarantinePath, target);
+          fs.rmSync(quarantinePath, { force: true });
+        } else if (restorePath !== null) fs.renameSync(restorePath, target);
         else fs.rmSync(target, { force: true });
       } catch { /* best effort: never lose the old bytes by accident */ }
     };
@@ -1138,15 +1200,7 @@ export class BackupRepository {
       restorePrevious();
       throw error;
     }
-    // Never destroy replaced bytes: an overwritten corrupt/old payload is kept
-    // under files/.quarantine/ before the new bytes take its place.
-    if (previous !== null && (!existing || existing.bytes !== previous.length || existing.sha256 !== sha256(previous))) {
-      try {
-        const quarantineDir = resolveWithin(scope.dir, 'files', '.quarantine');
-        fs.mkdirSync(quarantineDir, { recursive: true });
-        fs.writeFileSync(resolveWithin(quarantineDir, `${id}-${Date.now()}-${randomBytes(4).toString('hex')}`), previous);
-      } catch { /* quarantine is best effort; the new commit is still valid */ }
-    }
+    if (restorePath !== null) { try { fs.rmSync(restorePath, { force: true }); } catch { /* best effort */ } }
     const now = new Date().toISOString();
     // A file is only `valid` when the caller supplied both a size and a hash and
     // the freshly written bytes match them. Presence/absence of metadata alone

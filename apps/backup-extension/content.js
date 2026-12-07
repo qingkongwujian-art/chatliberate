@@ -341,13 +341,16 @@ async function backup(trigger='manual', options={}) {
         await send('workspace-finish',{ workspaceId:account.id, errors:errors.filter(error=>error.category!=='index'), indexComplete });
       }
     }
-    if (runOptions.forceCurrent && forcedScopes.size !== 1) {
-      throw new Error(forcedScopes.size === 0
+    // Force-current is scoped to exactly one conversation, but failing that
+    // check must not discard an otherwise completed run. Record a run-level
+    // error and finish normally so completed work is reported as partial.
+    const forceCurrentError = runOptions.forceCurrent && forcedScopes.size !== 1
+      ? (forcedScopes.size === 0
         ? '当前对话不在任何可访问的备份范围中；请确认已打开本账号的对话并完成索引后重试'
-        : '当前对话同时属于多个备份范围，无法确定范围；请改用“强制全部”备份');
-    }
-    const finished=await send('run-finish'); began=false;
-    return {state:finished.state};
+        : '当前对话同时属于多个备份范围，无法确定范围；请改用“强制全部”备份')
+      : null;
+    const finished=await send('run-finish', forceCurrentError ? {forceCurrentError} : {}); began=false;
+    return {state:finished.state,...(forceCurrentError ? {forceCurrentError} : {})};
   } catch(error) {
     if (began) await send('abort',{reason:safeError(error)}).catch(()=>{});
     throw new Error(safeError(error));

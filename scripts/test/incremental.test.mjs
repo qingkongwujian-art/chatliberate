@@ -175,6 +175,9 @@ test('first run commits the whole index and a second identical run needs no deta
   assert.equal(readMeta(root, 'conv-b').listing.archived, true);
   assert.equal(readMeta(root, 'conv-c').listing.projectName, 'Project One');
   const catalogBefore = fs.readFileSync(path.join(personalDir, 'catalog.json'), 'utf8');
+  const metaFileA = path.join(personalDir, 'conversations', 'conv-a', 'meta.json');
+  const metaBytesBefore = fs.readFileSync(metaFileA);
+  const metaMtimeBefore = fs.statSync(metaFileA).mtimeMs;
 
   const second = new BackupHost(root);
   begin(second, {}, [{ id: 'personal' }, { id: 'team' }]);
@@ -190,6 +193,8 @@ test('first run commits the whole index and a second identical run needs no deta
   finish(second, 'team');
   assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
   assert.equal(fs.readFileSync(path.join(personalDir, 'catalog.json'), 'utf8'), catalogBefore, 'catalog must not churn');
+  assert.deepEqual(fs.readFileSync(metaFileA), metaBytesBefore, 'an unchanged reconcile must not rewrite meta.json');
+  assert.equal(fs.statSync(metaFileA).mtimeMs, metaMtimeBefore, 'an unchanged reconcile must leave meta.json mtime untouched');
   const secondSuccess = JSON.parse(fs.readFileSync(path.join(root, 'latest-success.json'), 'utf8'));
   assert.notEqual(secondSuccess.runId, firstSuccess.runId);
 });
@@ -515,6 +520,7 @@ test('a failed detail commit keeps the old snapshot and leaves the workspace par
   assert.deepEqual(fs.readFileSync(path.join(scopePath(root), 'conversations', 'kept', 'raw.json')), rawBefore);
   const finished = finish(second, 'personal');
   assert.equal(finished.state, 'partial', 'an uncommitted planned conversation must keep the workspace partial');
+  assert.equal(finished.counts.requests.detail, 1, 'a failed commit still counts the detail response that was sent');
   assert.equal(second.handle({ op: 'run-finish' }).state, 'partial');
   assert.equal(fs.existsSync(path.join(root, 'latest-success.json')), true, 'previous success marker is kept, not deleted');
 

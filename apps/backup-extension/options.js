@@ -71,7 +71,8 @@ $('forceCurrent').onclick=()=>act($('forceCurrent'),async()=>{
  const current=await request('current-conversation');
  if(!current?.id)throw new Error('未找到当前对话；请先在 Edge 中打开要备份的对话再重试');
  $('message').textContent='正在强制备份当前对话…';
- await request('run',{options:{forceCurrent:true,forceConversationIds:[current.id]}});
+ const result=await request('run',{options:{forceCurrent:true,forceConversationIds:[current.id]}});
+ if(result?.forceCurrentError)throw new Error(result.forceCurrentError);
 });
 $('forceAll').onclick=()=>act($('forceAll'),()=>request('run',{options:{forceAll:true}}));
 $('export').onclick=()=>act($('export'),async()=>{
