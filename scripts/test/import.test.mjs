@@ -375,3 +375,58 @@ test('a broken legacy source cannot block the first repository initialization', 
   assert.equal(fs.existsSync(path.join(root, 'repository', 'schema.json')), true);
   host.handle({ op: 'abort', reason: 'test cleanup' });
 });
+
+test('the first run imports only the latest-success run and defers the rest untouched', async t => {
+  const root = tempRoot(t);
+  writeRun(root, {
+    runId: 'run-000-reference',
+    conversations: [{ id: 'referenced', payload: conversation('referenced', { title: 'Referenced', update_time: 1700001000 }) }],
+  });
+  // A large history: every other run is unreadable on purpose, so any full scan
+  // would quarantine 40 sources. The bounded import must never open them.
+  for (let i = 1; i <= 40; i += 1) {
+    const name = `run-${String(i).padStart(3, '0')}-broken`;
+    fs.mkdirSync(path.join(root, 'runs', name), { recursive: true });
+    fs.writeFileSync(path.join(root, 'runs', name, 'manifest.json'), '{not json');
+  }
+  // The pointer names the oldest run, so a newest-run fallback cannot explain a pass.
+  fs.writeFileSync(path.join(root, 'latest-success.json'), JSON.stringify({ runDir: path.join(root, 'runs', 'run-000-reference'), finishedAt: '2024-01-01T00:00:00.000Z' }));
+  const host = new BackupHost(root);
+  enroll(host);
+
+  const started = host.handle({ op: 'repo-begin', email: EMAIL, accounts: [{ id: 'personal' }], trigger: 'manual' });
+  assert.equal(started.scopes.length, 1);
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'conversations', 'referenced', 'raw.json')), true, 'the referenced run is imported');
+  const ledger = readJsonFile(path.join(root, 'repository', 'imports', 'ledger.json'));
+  assert.deepEqual(Object.keys(ledger.sources), ['runs/run-000-reference'], 'no other run was imported');
+  const quarantine = readJsonFile(path.join(root, 'repository', 'imports', 'quarantine.json'));
+  assert.deepEqual(quarantine, [], 'deferred runs are never opened or quarantined');
+  const log = fs.readFileSync(path.join(root, 'backup.log'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const auto = log.find(entry => entry.event === 'repository-imported-auto');
+  assert.equal(auto.run, 'run-000-reference');
+  assert.equal(auto.deferred, 40, 'the deferred history is counted and logged');
+  host.handle({ op: 'abort', reason: 'test cleanup' });
+});
+
+test('an explicit import scans every legacy run by default and can be narrowed to specific runs', async t => {
+  const root = tempRoot(t);
+  for (const [runId, id, updateTime] of [['run-a', 'conv-a', 1700000100], ['run-b', 'conv-b', 1700000200], ['run-c', 'conv-c', 1700000300]]) {
+    writeRun(root, { runId, conversations: [{ id, payload: conversation(id, { title: id, update_time: updateTime }) }] });
+  }
+  const host = new BackupHost(root);
+  enroll(host);
+
+  const narrowed = host.handle({ op: 'repo-import', email: EMAIL, runIds: ['run-b'] });
+  assert.equal(narrowed.imported, 1);
+  assert.equal(narrowed.deferred, 2, 'unselected runs are reported as deferred');
+  assert.deepEqual(Object.keys(readJsonFile(path.join(root, 'repository', 'imports', 'ledger.json')).sources), ['runs/run-b']);
+
+  // The default (no selection) is the explicit full migration documented for
+  // `repo-import`: every remaining run is scanned.
+  const full = host.handle({ op: 'repo-import', email: EMAIL });
+  assert.equal(full.imported, 2);
+  assert.equal(full.deferred, 0);
+  const ledger = readJsonFile(path.join(root, 'repository', 'imports', 'ledger.json'));
+  assert.deepEqual(Object.keys(ledger.sources).sort(), ['runs/run-a', 'runs/run-b', 'runs/run-c']);
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'conversations', 'conv-a', 'raw.json')), true);
+});

@@ -2,6 +2,13 @@ const $=id=>document.getElementById(id);
 async function request(op,args={}){const r=await chrome.runtime.sendMessage({type:'backup-ui',op,...args});if(!r?.ok)throw new Error(r?.error||'本机备份组件没有响应');return r.result;}
 const stateNames={complete:'备份成功并已核对',partial:'部分备份：请查看缺漏记录',failed:'备份失败：已保存内容会保留',running:'正在备份', 'not-started':'尚未开始'};
 let dirty=false;
+// Long runs outlive one MV3 message channel, so the page polls the host status
+// while a backup is running instead of awaiting the run request.
+let statusPoll=null;
+function pollStatus(running){
+  if(running){if(!statusPoll)statusPoll=setInterval(()=>refresh().catch(()=>{}),2000);}
+  else if(statusPoll){clearInterval(statusPoll);statusPoll=null;}
+}
 $('time').oninput=$('time2').oninput=$('enabled').onchange=()=>{dirty=true;};
 
 const value=item=>item===undefined||item===null||item===''?'—':String(item);
@@ -44,6 +51,7 @@ async function refresh(){
  if(!dirty){$('enabled').checked=c.enabled;[c.times[0],c.times[1]].forEach((t,i)=>{$(i?'time2':'time').value=t?String(t.hour).padStart(2,'0')+':'+String(t.minute).padStart(2,'0'):'';});}
  const status=c.status??{state:'not-started'};
  const running=c.running===true||status.state==='running';
+ pollStatus(running);
  $('summary').textContent=(running?'正在备份：':'')+(stateNames[status.state]||status.state)+(c.lastError?'；'+c.lastError:'');
  $('progress').textContent=`阶段：${value(status.phase)}；进度：${value(status.current)} / ${value(status.total)}`;
  $('lastSuccess').textContent=`最近完整成功：${value(status.lastSuccessAt)}；完整成功时段：${value(status.lastSuccessSlot)}`;
@@ -56,9 +64,9 @@ async function refresh(){
  $('bind').disabled=running;
  if(c.expectedEmail)$('identity').textContent='已绑定账号：'+c.expectedEmail;
 }
-async function act(button,fn){button.disabled=true;$('message').textContent='处理中…';try{await fn();$('message').textContent='操作已完成，请查看最近结果。';}catch(e){$('message').textContent=e.message;}finally{button.disabled=false;await refresh().catch(()=>{});}}
+async function act(button,fn,{done='操作已完成，请查看最近结果。'}={}){button.disabled=true;$('message').textContent='处理中…';try{await fn();$('message').textContent=done;}catch(e){$('message').textContent=e.message;}finally{button.disabled=false;await refresh().catch(()=>{});}}
 $('bind').onclick=()=>act($('bind'),async()=>{await request('enroll',{email:$('email').value.trim()});await request('run');});
-$('run').onclick=()=>act($('run'),()=>request('run'));
+$('run').onclick=()=>act($('run'),()=>request('run'),{done:'备份已在后台启动，进度每 2 秒刷新。'});
 $('forceCurrent').onclick=()=>act($('forceCurrent'),async()=>{
  const current=await request('current-conversation');
  if(!current?.id)throw new Error('未找到当前对话；请先在 Edge 中打开要备份的对话再重试');

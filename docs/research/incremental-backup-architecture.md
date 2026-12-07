@@ -173,7 +173,7 @@ allowlisted only for the ChatGPT content script:
 | `aux` | `{workspaceId, kind:'memory'|'customInstructions', status, data?, sha256?, error?}` | `{status:'updated'|'unchanged'|'unsupported'|'failed'}` |
 | `workspace-finish` | `{workspaceId, indexComplete, errors, stats}` | `{state, counts, reportPath}` |
 | `run-finish` | `{}` | `{state, reportPath, fullRange, counts}` |
-| `repo-import` | `{}` | `{imported, skipped, quarantine}` |
+| `repo-import` | `{runIds?, runPaths?, zipMappings?}` | `{imported, skipped, quarantine, deferred, sources}` |
 | `repo-export-zip` | `{workspaceIds?, outputPath?}` | `{path, entries, missingAttachments, cloudMissing}` |
 
 `inventoryItem` contains only summary/integrity fields: `{id, title,
@@ -301,7 +301,17 @@ manual retry behavior stay unchanged.
 
 ## Legacy import
 
-Migration is idempotent and non-destructive:
+Migration is idempotent and non-destructive. The automatic migration that
+`repo-begin` performs when `repository/schema.json` is missing is bounded: it
+imports only the run named by `<root>/latest-success.json` (`runDir` basename),
+falling back to the newest `runs/` directory, and logs the deferred count. A
+history of many large runs therefore cannot stall repository initialization.
+Every other run stays untouched for an explicit `repo-import`, which still
+scans all legacy runs unless the caller narrows it with `runIds`/`runPaths`.
+ZIPs in `repository/imports/*.zip` are always scanned: they are a deliberate
+user-supplied input, not unbounded local history.
+
+Import rules:
 
 - Scan `<root>/runs/*` for manifests whose email matches the bound account
   and whose account ids are valid. A complete/partial run may contribute

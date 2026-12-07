@@ -90,8 +90,10 @@ test('repository persists raw snapshots across host restart and pages inventory'
   assert.equal(personal.items.length, 1);
   assert.equal(personal.items[0].id, 'big');
   assert.equal(personal.items[0].title, 'Big Conversation');
-  assert.equal(personal.items[0].freshnessTrusted, false);
-  assert.equal(personal.items[0].freshnessReason, 'pending-index-reconciliation');
+  // The client supplied the listing that triggered the fetch and the raw detail
+  // agrees with it, so freshness is verified even without an index page.
+  assert.equal(personal.items[0].freshnessTrusted, true);
+  assert.equal(personal.items[0].freshnessReason, 'index-verified');
 
   const pages = [];
   let offset = 0;

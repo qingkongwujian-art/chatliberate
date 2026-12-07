@@ -621,14 +621,43 @@ export class BackupRepository {
     // Hash the bytes, not only the size: same-size corruption must be repaired
     // from cloud rather than silently planned as unchanged.
     let pairValid = false;
+    let pair = null;
     if (snapshot.valid === true && fs.existsSync(rawFile)) {
-      try { pairValid = this.inspectConversationPair(rawFile, metaFile, id).pairValid; }
-      catch { pairValid = false; }
+      try { pair = this.inspectConversationPair(rawFile, metaFile, id); pairValid = pair.pairValid; }
+      catch { pair = null; pairValid = false; }
     }
     if (snapshot.valid !== true || !pairValid) return { reason: 'local-snapshot-missing' };
     const storedUpdate = typeof meta.updateTime === 'number' ? meta.updateTime : null;
     const incomingUpdate = typeof listing.updateTime === 'number' ? listing.updateTime : null;
     if (storedUpdate === null || incomingUpdate === null || incomingUpdate < storedUpdate) return { reason: 'uncertain' };
+    // Older builds wrote `listing-race` whenever any index page was missing,
+    // even though the fetched detail matched its own listing, so whole runs were
+    // re-downloaded forever. Repair that persisted falsehood once, and only
+    // when the durable listing is self-consistent AND both the incoming listing
+    // and the raw detail agree with it. Real facts stay untouched: imported
+    // snapshots (`legacy-partial`/`legacy-zip`), `cloud-missing` and
+    // `listing-changed` are never promoted here.
+    let repaired = false;
+    if (meta.freshness?.trusted !== true && meta.freshness?.reason === 'listing-race') {
+      const stored = meta.listing ?? {};
+      const storedHash = typeof stored.hash === 'string' ? stored.hash : null;
+      const rawUpdate = typeof pair?.raw?.update_time === 'number' ? pair.raw.update_time : null;
+      const rawTitle = typeof pair?.raw?.title === 'string' ? pair.raw.title : null;
+      const verified = storedHash !== null
+        && storedHash === listingHash(stored)
+        && storedHash === listingHash(listing)
+        && typeof stored.updateTime === 'number'
+        && meta.updateTime === stored.updateTime
+        && (meta.title ?? null) === (stored.title ?? null)
+        && rawUpdate === stored.updateTime
+        && rawTitle === (stored.title ?? null);
+      if (verified) {
+        const freshness = { trusted: true, reason: 'verified-repaired' };
+        atomicWriteJson(metaFile, { ...meta, freshness, updatedAt: new Date().toISOString() });
+        meta.freshness = freshness;
+        repaired = true;
+      }
+    }
     if (meta.freshness?.trusted !== true) {
       return { reason: meta.freshness?.reason === 'listing-changed' ? 'changed' : 'uncertain' };
     }
@@ -636,8 +665,8 @@ export class BackupRepository {
     if (incomingUpdate !== storedUpdate || hash !== (meta.listing?.hash ?? null)) return { reason: 'changed' };
     const states = this.attachmentStates(scope, id, files).fileIds;
     const broken = [...new Set([...states.missing, ...states.failed, ...states.corrupt, ...states.unverified])];
-    if (broken.length) return { reason: 'attachment-repair', fileIds: broken };
-    return { reason: null };
+    if (broken.length) return { reason: 'attachment-repair', fileIds: broken, repaired };
+    return { reason: null, repaired };
   }
 
   // Decide what actually needs a detail request. Only actionable items are
@@ -658,8 +687,10 @@ export class BackupRepository {
       'attachment-repair': 'attachmentRepair',
     };
     const items = [];
+    const repaired = [];
     for (const listing of listings) {
       const decision = this.planReason(scope, files, listing, { forceAll, forceIds });
+      if (decision.repaired) repaired.push(listing.id);
       if (decision.reason === null) { stats.skipped += 1; continue; }
       stats[key[decision.reason]] += 1;
       const item = { id: listing.id, summary: listing, reason: decision.reason };
@@ -668,6 +699,20 @@ export class BackupRepository {
     }
     const time = (value) => (typeof value === 'number' ? value : -Infinity);
     items.sort((a, b) => time(b.summary.updateTime) - time(a.summary.updateTime) || a.id.localeCompare(b.id));
+    // A repaired freshness is a durable state change: keep inventory honest
+    // without rewriting the whole catalog on every run.
+    if (repaired.length) {
+      const catalog = this.readCatalog(scope);
+      let changed = false;
+      for (const id of repaired) {
+        const meta = this.readMetaInScope(scope, id);
+        const item = meta ? this.inventoryItem(meta, scope.dir, files) : null;
+        if (item) catalog.conversations[id] = item;
+        else delete catalog.conversations[id];
+        changed = true;
+      }
+      if (changed) atomicWriteJson(resolveWithin(scope.dir, 'catalog.json'), catalog);
+    }
     return { items, indexComplete: options.indexComplete !== false, stats };
   }
 
@@ -2058,7 +2103,12 @@ export class BackupRepository {
   // Synchronous, idempotent migration of legacy runs/ and import ZIPs. Source
   // directories are read-only: fingerprints are compared before and after and
   // a changed source is quarantined instead of being claimed as complete.
-  importLegacy({ email, zipMappings = [] } = {}) {
+  // Legacy runs are optionally restricted to explicit run directories. The
+  // automatic first-run migration passes only the latest-success run so a large
+  // history cannot stall `repo-begin`; an explicit `repo-import` (no selection)
+  // still scans every run. ZIPs are always scanned: they are a deliberate
+  // user-supplied input, not an unbounded local history.
+  importLegacy({ email, zipMappings = [], runIds, runPaths } = {}) {
     if (typeof email !== 'string' || !email.trim()) throw new Error('Missing account identity');
     const boundEmail = email.trim();
     this.ensure();
@@ -2092,10 +2142,29 @@ export class BackupRepository {
     const saveLedger = () => atomicWriteJson(ledgerFile, ledger);
     const saveQuarantine = () => atomicWriteJson(quarantineFile, quarantineEntries);
     const runsDir = resolveWithin(this.root, 'runs');
-    for (const entry of safeReaddir(runsDir)) {
-      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
-      const runDir = resolveWithin(runsDir, entry.name);
-      this.importRunSource({ source: `runs/${entry.name}`, runDir, email: boundEmail, report, ledger, record, saveLedger, saveQuarantine });
+    const available = safeReaddir(runsDir)
+      .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && !entry.name.startsWith('.'))
+      .map(entry => entry.name);
+    const requested = Array.isArray(runIds) ? runIds : Array.isArray(runPaths) ? runPaths : null;
+    const selected = [];
+    const selectedNames = new Set();
+    for (const value of requested ?? available) {
+      if (typeof value !== 'string' || !value.trim()) continue;
+      const name = requested ? path.basename(path.resolve(this.root, value.trim())) : value;
+      if (!/^[a-zA-Z0-9._-]{1,180}$/.test(name) || name === '.' || name === '..' || selectedNames.has(name)) continue;
+      let runDir;
+      try { runDir = resolveWithin(runsDir, name); } catch { continue; }
+      let stat;
+      try { stat = fs.lstatSync(runDir); } catch { continue; }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+      selectedNames.add(name);
+      selected.push({ name, runDir });
+    }
+    // Deferred runs stay untouched for an explicit `repo-import`; the count is
+    // logged so a bounded first run is visible instead of silently partial.
+    report.deferred = available.filter(name => !selectedNames.has(name)).length;
+    for (const { name, runDir } of selected) {
+      this.importRunSource({ source: `runs/${name}`, runDir, email: boundEmail, report, ledger, record, saveLedger, saveQuarantine });
     }
     for (const entry of safeReaddir(importsDir)) {
       if (!entry.isFile() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
