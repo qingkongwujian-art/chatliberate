@@ -115,12 +115,15 @@ export async function fetchWithRetry(
 
     if (!response.ok) {
       if (response.status === 404) {
-        const error = new Error(`Not found: ${url}`);
-        (error as Error & { noRetry?: boolean }).noRetry = true;
+        const error = new Error(`Not found: ${url}`) as Error & { noRetry?: boolean; status?: number };
+        error.noRetry = true;
+        error.status = response.status;
         throw error;
       }
       if (attempt === retries - 1) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        const error = new Error(`HTTP ${response.status}: ${response.statusText}`) as Error & { status?: number };
+        error.status = response.status;
+        throw error;
       }
       await sleep(Math.min(2000 * (attempt + 1), MAX_RETRY_WAIT_MS));
       continue;

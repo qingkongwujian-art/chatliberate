@@ -24,7 +24,7 @@ function normalizeErrors(list, category) {
 function freshRepoStats() {
   return {
     scanned: 0, new: 0, updated: 0, skipped: 0, uncertain: 0, forced: 0, failed: 0, cloudMissing: 0,
-    attachmentsDownloaded: 0, attachmentsReused: 0, attachmentsFailed: 0,
+    attachmentsDownloaded: 0, attachmentsReused: 0, attachmentsFailed: 0, attachmentsUnavailable: 0,
     auxiliary: {},
     requests: { index: 0, detail: 0, attachment: 0, auxiliary: 0 },
   };
@@ -52,6 +52,10 @@ function writeJson(file, value) {
 function segment(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(value)) throw new Error('Unsafe or missing identifier');
   return value;
+}
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+  catch { const end = Date.now() + ms; while (Date.now() < end) { /* spin */ } }
 }
 function safeJoin(base, ...parts) {
   const target = path.resolve(base, ...parts);
@@ -93,6 +97,7 @@ export class BackupHost {
         attachmentsDownloaded: ws?.stats.attachmentsDownloaded ?? 0,
         attachmentsReused: ws?.stats.attachmentsReused ?? 0,
         attachmentsFailed: ws?.stats.attachmentsFailed ?? 0,
+        attachmentsUnavailable: ws?.stats.attachmentsUnavailable ?? 0,
         auxiliary: ws?.stats.auxiliary ?? {},
         requests: { ...(ws?.stats.requests ?? freshRepoStats().requests) },
         durationMs: typeof ws?.startedAt === 'number' ? Date.now() - ws.startedAt : null,
@@ -100,17 +105,65 @@ export class BackupHost {
       };
     });
   }
-  acquireLock() {
-    const lockFile = path.join(this.root, 'backup.lock');
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let fd;
+  // Take the reclaim guard (a directory) so lock creation and stale-lock
+  // reclamation are serialized: two processes can never both inspect the pid,
+  // both unlink, and both create. A crashed holder leaves only a directory,
+  // so a guard older than 30s is treated as stale and removed.
+  acquireLockGuard() {
+    const guard = path.join(this.root, 'backup.lock.guard');
+    // A crashed holder leaves the directory behind. Wait longer than the
+    // stale threshold instead of failing while the stale guard is still
+    // considered fresh (400 * 10ms previously gave up after only 4s).
+    for (let attempt = 0; attempt < 3500; attempt++) {
       try {
-        fd = fs.openSync(lockFile, 'wx');
+        fs.mkdirSync(guard);
+        return guard;
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
+      }
+      try {
+        const stat = fs.statSync(guard);
+        if (Date.now() - stat.mtimeMs > 30_000) {
+          try { fs.rmdirSync(guard); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          continue;
+        }
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      sleepSync(10);
+    }
+    throw new Error('Another backup process is running');
+  }
+  acquireLock() {
+    const lockFile = path.join(this.root, 'backup.lock');
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const guard = this.acquireLockGuard();
+      try {
+        let fd;
+        try {
+          fd = fs.openSync(lockFile, 'wx');
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+        }
+        if (fd !== undefined) {
+          try {
+            fs.writeFileSync(fd, String(process.pid));
+            fs.fsyncSync(fd);
+          } catch (error) {
+            try { fs.closeSync(fd); } catch { /* ignore */ }
+            try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
+            throw error;
+          }
+          this.lock = fd;
+          this.lockFile = lockFile;
+          return;
+        }
+        // The lock already exists. Only the guard holder reads its pid, so a
+        // lock cannot be replaced or deleted out from under a live holder.
         let pid;
         try { pid = Number(fs.readFileSync(lockFile, 'utf8').trim()); }
-        catch (readError) { if (readError.code === 'ENOENT') continue; throw readError; }
+        catch (error) { if (error.code === 'ENOENT') continue; throw error; }
         let alive = false;
         if (Number.isInteger(pid) && pid > 0) {
           try { process.kill(pid, 0); alive = true; }
@@ -118,19 +171,9 @@ export class BackupHost {
         }
         if (alive) throw new Error('Another backup process is running');
         try { fs.unlinkSync(lockFile); } catch (unlinkError) { if (unlinkError.code !== 'ENOENT') throw unlinkError; }
-        continue;
+      } finally {
+        try { fs.rmdirSync(guard); } catch { /* guard cleanup is best effort */ }
       }
-      try {
-        fs.writeFileSync(fd, String(process.pid));
-        fs.fsyncSync(fd);
-      } catch (error) {
-        try { fs.closeSync(fd); } catch { /* ignore */ }
-        try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
-        throw error;
-      }
-      this.lock = fd;
-      this.lockFile = lockFile;
-      return;
     }
     throw new Error('Another backup process is running');
   }
@@ -183,7 +226,7 @@ export class BackupHost {
     }
     if (m.op === 'enroll') {
       if (!m.email || typeof m.email !== 'string' || m.email.toLowerCase() !== m.confirmEmail?.trim().toLowerCase()) throw new Error('Account confirmation does not match the browser session');
-      if (this.runDir) throw new Error('Backup is already running');
+      if (this.runDir || this.repoRun) throw new Error('Backup is already running');
       const c = json(this.configFile);
       if (c.expectedEmail && c.expectedEmail.toLowerCase() !== m.email.toLowerCase()) throw new Error('Another account is already bound; review config.json before changing it');
       writeJson(this.configFile, { ...c, expectedEmail: m.email });
@@ -237,9 +280,23 @@ export class BackupHost {
       this.acquireLock();
       try {
         this.repository = new BackupRepository(this.root, this.repositoryOptions());
+        // A first run (no schema yet) migrates legacy runs/ automatically so
+        // the product path needs no chat-page `repo-import` op. The legacy
+        // source is read-only; a bad source is logged, never fatal.
+        const firstRun = !fs.existsSync(path.join(this.repository.dir, 'schema.json'));
         this.repository.ensure();
         const scopes = new Map();
         const startedAt = Date.now();
+        // Recover interrupted commits/transfers before accepting new chunks.
+        this.repository.recoverAll();
+        if (firstRun) {
+          try {
+            const imported = this.repository.importLegacy({ email: m.email.trim() });
+            this.log('repository-imported-auto', { imported: imported.imported, skipped: imported.skipped, quarantine: imported.quarantine.length });
+          } catch (error) {
+            this.log('repository-import-failed-auto', { error: sanitizeMessage(error) });
+          }
+        }
         for (const account of m.accounts) {
           scopes.set(account.id, {
             workspaceId: account.id,
@@ -261,8 +318,6 @@ export class BackupHost {
             startedAt,
           });
         }
-        // Recover interrupted commits/transfers before accepting new chunks.
-        this.repository.recoverAll();
         const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
         this.repoRun = {
           runId,
@@ -447,6 +502,19 @@ export class BackupHost {
       };
     }
     if (m.op === 'chunk' && this.repoRun) return this.repoChunk(m);
+    if (m.op === 'file-unavailable' && this.repoRun) {
+      // A permanent download failure (404/410). Recorded as a durable negative
+      // fact so later runs stop retrying it and reports can surface the gap.
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      const ws = run.scopes.get(workspaceId);
+      if (!ws || ws.finished) throw new Error('Workspace is not writable');
+      const id = segment(m.id);
+      const reason = typeof m.reason === 'string' && m.reason.trim() ? m.reason.trim().slice(0, 120) : 'permanently-unavailable';
+      const entry = this.repository.markFileUnavailable({ email: run.email, workspaceId, id, reason });
+      ws.stats.attachmentsUnavailable += 1;
+      return { ok: true, file: entry, state: 'unavailable' };
+    }
     if (m.op === 'conversation-commit' && this.repoRun) {
       const run = this.repoRun;
       const workspaceId = segment(m.workspaceId);
@@ -472,16 +540,23 @@ export class BackupHost {
         : undefined;
       const isNew = !this.repository.readMeta(run.email, workspaceId, id);
       try {
-        const item = this.repository.commitConversation({
+        const result = this.repository.commitConversation({
           email: run.email, workspaceId, id, summary, listing: summary, ...(freshness ? { freshness } : {}),
           sha256: m.sha256, bytes: m.bytes, buffer,
         });
         fs.rmSync(part, { force: true });
         run.transfers.delete(`${workspaceId}:conversation:${id}`);
+        // The id is accounted for either way: a stale detail response must not
+        // make workspace-finish report an uncommitted conversation.
         ws.committed.add(id);
         ws.stats.requests.detail += 1;
+        if (result.skipped === true) {
+          ws.stats.skipped += 1;
+          ws.stats.uncertain += 1;
+          return { ok: true, skipped: true, reason: result.reason, item: result.item };
+        }
         if (isNew) ws.stats.new += 1; else ws.stats.updated += 1;
-        return { ok: true, item };
+        return { ok: true, item: result };
       } catch (error) {
         // A failed commit must not leave the transfer marked complete: the
         // client may retry from offset 0, which overwrites the part file.
@@ -525,8 +600,16 @@ export class BackupHost {
       const uncommitted = [];
       let deferredRefs = 0;
       for (const id of planned) {
-        if (ws.committed.has(id)) continue;
         const reason = ws.plan?.items.find(item => item.id === id)?.reason;
+        if (ws.committed.has(id)) {
+          // A committed body can still be incomplete: references that never
+          // became valid keep the workspace partial. `unavailable` is a
+          // permanent fact and is surfaced in counts, not as a failure.
+          const states = this.repository.attachmentSummary(run.email, workspaceId, id).fileIds;
+          const broken = [...new Set([...states.missing, ...states.failed, ...states.corrupt, ...states.unverified])];
+          if (broken.length) { deferred.push(id); deferredRefs += broken.length; }
+          continue;
+        }
         if (reason === 'attachment-repair') {
           // No detail request is needed: the stored raw snapshot is the source
           // of truth. Only an attachment that is still broken keeps the scope
@@ -564,6 +647,7 @@ export class BackupHost {
         attachmentsDownloaded: ws.stats.attachmentsDownloaded,
         attachmentsReused: ws.stats.attachmentsReused,
         attachmentsFailed: ws.stats.attachmentsFailed,
+        attachmentsUnavailable: ws.stats.attachmentsUnavailable,
         skipped: ws.stats.skipped,
         new: ws.stats.new,
         updated: ws.stats.updated,

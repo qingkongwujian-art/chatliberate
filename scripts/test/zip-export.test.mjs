@@ -487,3 +487,76 @@ test('export validates account and workspace identity and never mixes scopes', a
   enroll(empty);
   assert.throws(() => empty.handle({ op: 'repo-export-zip', email: EMAIL }), /not initialized/i);
 });
+
+test('unverified conversations and attachments are reported but never exported', async t => {
+  const root = tempRoot(t);
+  offline(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  const specs = [
+    {
+      id: 'c-kept',
+      title: 'Kept Chat',
+      updateTime: 1700000100,
+      ordinary: { fileId: 'file-unverified', fileName: 'unverified.txt', contentType: 'text/plain', data: Buffer.from('unverified bytes\n') },
+    },
+    { id: 'c-unverified', title: 'Unverified Chat', updateTime: 1700000200 },
+    {
+      id: 'c-gone',
+      title: 'Gone Chat',
+      updateTime: 1700000300,
+      image: { fileId: 'file-gone', fileName: 'file-gone.png', contentType: 'image/png', data: Buffer.from('GONE-PNG') },
+    },
+  ];
+  seedScope(host, 'personal', specs);
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+
+  const scope = scopePath(root);
+  // Provenance is lost for one attachment and one snapshot is not verified:
+  // both must be reported and omitted, never silently exported.
+  const filesState = JSON.parse(fs.readFileSync(path.join(scope, 'files.json'), 'utf8'));
+  filesState.files['file-unverified'].state = 'unverified';
+  filesState.files['file-gone'].state = 'unavailable';
+  filesState.files['file-gone'].error = 'http-404';
+  fs.writeFileSync(path.join(scope, 'files.json'), JSON.stringify(filesState));
+  const metaFile = path.join(scope, 'conversations', 'c-unverified', 'meta.json');
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  meta.snapshot.valid = false;
+  fs.writeFileSync(metaFile, JSON.stringify(meta));
+
+  const item = exportZip(new BackupHost(root)).get('personal');
+  assert.equal(item.state, 'partial');
+  assert.equal(item.conversations, 2);
+  assert.equal(item.files, 0);
+
+  const zip = readZip(item);
+  const names = Object.keys(zip);
+  assert.equal(names.includes('files/file-unverified.txt'), false);
+  assert.equal(names.includes('files/file-gone.png'), false);
+  assert.equal(names.some(name => name.includes('unverified-chat')), false);
+  const conversations = JSON.parse(Buffer.from(zip['conversations.json']).toString('utf8'));
+  assert.deepEqual(conversations.map(conversation => conversation.conversation_id), ['c-gone', 'c-kept']);
+  const index = Buffer.from(zip['INDEX.md']).toString('utf8');
+  assert.equal(index.includes('Unverified Chat'), false);
+  for (const slug of ['kept-chat', 'gone-chat']) {
+    const entry = names.find(name => name.startsWith('markdown/') && name.includes(slug));
+    assert.ok(entry, `${slug} markdown must exist`);
+    const markdown = Buffer.from(zip[entry]).toString('utf8');
+    assert.equal(markdown.includes('file-unverified'), false, 'no dangling link to an omitted attachment');
+    assert.equal(markdown.includes('../files/file-gone'), false, 'no dangling link to an unavailable attachment');
+    for (const link of markdownLinks(markdown)) {
+      assert.equal(Object.hasOwn(zip, resolveLink(entry, link)), true);
+    }
+    if (slug === 'gone-chat') assert.match(markdown, /\[image file-gone unavailable in this offline export\]/);
+  }
+
+  const manifest = JSON.parse(Buffer.from(zip['manifest.json']).toString('utf8'));
+  assert.equal(manifest.state, 'partial');
+  assert.deepEqual(manifest.unverified.map(entry => `${entry.kind}:${entry.id}:${entry.reason}`).sort(), [
+    'attachment:file-unverified:provenance-unverified',
+    'conversation:c-unverified:snapshot-unverified',
+  ]);
+  assert.deepEqual(manifest.missing, [{ kind: 'attachment', id: 'file-gone', reason: 'permanently-unavailable' }]);
+  assert.deepEqual(manifest.corrupt, []);
+});

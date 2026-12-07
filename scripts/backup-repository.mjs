@@ -363,6 +363,9 @@ export class BackupRepository {
   fileState(scopeDir, entry) {
     if (!entry || typeof entry !== 'object') return 'missing';
     if (entry.state === 'failed') return 'failed';
+    // A permanently unavailable attachment (404/410 from the cloud) is a
+    // durable fact, not a transient failure: retrying it would never succeed.
+    if (entry.state === 'unavailable') return 'unavailable';
     if (entry.state === 'unverified') return 'unverified';
     if (entry.state === 'corrupt') return 'corrupt';
     if (entry.state !== 'valid') return 'missing';
@@ -381,7 +384,7 @@ export class BackupRepository {
   }
 
   attachmentsFor(scopeDir, id, files) {
-    const empty = { valid: 0, missing: 0, failed: 0, unverified: 0, corrupt: 0 };
+    const empty = { valid: 0, missing: 0, failed: 0, unverified: 0, corrupt: 0, unavailable: 0 };
     let conversation;
     try {
       conversation = readJson(resolveWithin(scopeDir, 'conversations', id, 'raw.json'));
@@ -395,7 +398,7 @@ export class BackupRepository {
       if (typeof fileId !== 'string' || !fileId || seen.has(fileId)) continue;
       seen.add(fileId);
       const state = this.fileState(scopeDir, files[fileId]);
-      if (state === 'valid' || state === 'missing' || state === 'failed' || state === 'unverified' || state === 'corrupt') counts[state] += 1;
+      if (state === 'valid' || state === 'missing' || state === 'failed' || state === 'unverified' || state === 'corrupt' || state === 'unavailable') counts[state] += 1;
       else counts.missing += 1;
     }
     return counts;
@@ -580,7 +583,7 @@ export class BackupRepository {
   // Attachments referenced by a stored raw snapshot, classified against
   // files.json. Read-only: no network and no reuse decision here.
   attachmentStates(scope, id, files) {
-    const fileIds = { valid: [], missing: [], failed: [], corrupt: [], unverified: [] };
+    const fileIds = { valid: [], missing: [], failed: [], corrupt: [], unverified: [], unavailable: [] };
     let raw;
     try { raw = readJson(resolveWithin(scope.dir, 'conversations', id, 'raw.json')); }
     catch { return { refs: [], fileIds }; }
@@ -884,6 +887,26 @@ export class BackupRepository {
     const conversation = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''));
     if ((conversation.conversation_id ?? conversation.id) !== id || !conversation.mapping || typeof conversation.mapping !== 'object') throw new Error('Invalid conversation payload');
 
+    // Monotonic guard: a detail response can be older than the durable
+    // snapshot (stale cache / listing race). Replacing a newer verified raw
+    // with an older body would silently regress the backup, so the existing
+    // conversation is kept untouched and the caller records `uncertain`.
+    const existingMeta = this.readMetaInScope(scope, id);
+    if (existingMeta && existingMeta.snapshot?.valid === true) {
+      const durableUpdate = typeof existingMeta.updateTime === 'number'
+        ? existingMeta.updateTime
+        : (typeof existingMeta.listing?.updateTime === 'number' ? existingMeta.listing.updateTime : null);
+      const incomingUpdate = typeof conversation.update_time === 'number' ? conversation.update_time : null;
+      if (durableUpdate !== null && incomingUpdate !== null && durableUpdate > incomingUpdate) {
+        const currentFiles = this.readFiles(scope);
+        return {
+          skipped: true,
+          reason: 'stale-detail',
+          item: this.inventoryItem(existingMeta, scope.dir, currentFiles),
+        };
+      }
+    }
+
     const summaryValue = summary && typeof summary === 'object' ? summary : {};
     const listing = {
       updateTime: summaryValue.updateTime ?? summaryValue.update_time ?? conversation.update_time ?? null,
@@ -915,7 +938,7 @@ export class BackupRepository {
     // raw commit, and only a recorded old path lets that pass remove the stale
     // derived file after writing and verifying the new one. Hashes stay stale on
     // purpose so the next derivation pass rewrites the content.
-    const previousMarkdown = this.readMetaInScope(scope, id)?.markdown ?? null;
+    const previousMarkdown = existingMeta?.markdown ?? null;
     const meta = {
       schemaVersion: SCHEMA_VERSION,
       id,
@@ -1111,6 +1134,40 @@ export class BackupRepository {
     return { ...entry };
   }
 
+  // Record a permanent attachment failure (404/410 from the cloud). Unlike
+  // `failed` this is a durable negative fact: the plan no longer treats the
+  // reference as repairable, while reports/verifiers still surface it.
+  markFileUnavailable({ email, workspaceId, id, reason = null, meta = {} } = {}) {
+    const scope = this.scope(email, workspaceId);
+    segment(id);
+    const metaValue = meta && typeof meta === 'object' ? meta : {};
+    const filesFile = resolveWithin(scope.dir, 'files.json');
+    let state = { schemaVersion: SCHEMA_VERSION, files: {} };
+    if (fs.existsSync(filesFile)) {
+      try {
+        const existing = readJson(filesFile);
+        if (existing && existing.schemaVersion === SCHEMA_VERSION && existing.files && typeof existing.files === 'object') state = existing;
+      } catch { /* corrupt state is replaced by the unavailable entry */ }
+    }
+    const previous = state.files[id] && typeof state.files[id] === 'object' ? state.files[id] : null;
+    if (previous && previous.state === 'valid' && this.fileState(scope.dir, previous) === 'valid') return { ...previous };
+    const ext = fileExtension(metaValue);
+    const entry = {
+      ...(previous ?? {}),
+      path: typeof previous?.path === 'string' ? previous.path : `files/${id}${ext}`,
+      bytes: Number.isInteger(previous?.bytes) ? previous.bytes : (Number.isInteger(metaValue.bytes) ? metaValue.bytes : null),
+      sha256: typeof previous?.sha256 === 'string' ? previous.sha256 : null,
+      contentType: previous?.contentType ?? metaValue.contentType ?? 'application/octet-stream',
+      fileName: previous?.fileName ?? metaValue.fileName ?? `${id}${ext}`,
+      state: 'unavailable',
+      fetchedAt: new Date().toISOString(),
+      verifiedAt: null,
+      error: sanitizeFailure(reason),
+    };
+    atomicWriteJson(filesFile, { ...state, files: { ...state.files, [id]: entry } });
+    return { ...entry };
+  }
+
   inventory({ email, workspaceId, offset = 0, limit = 200 } = {}) {
     if (!Number.isInteger(offset) || offset < 0) throw new Error('Invalid inventory offset');
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new Error('Invalid inventory limit');
@@ -1217,12 +1274,19 @@ export class BackupRepository {
         const ext = this.attachmentExtension(files[fileId]);
         if (ext) fileExtMap.set(fileId, ext);
       }
+      // Permanently unavailable attachments must not leave dangling image links:
+      // their availability is part of the layout hash so the body is re-derived
+      // when a valid file later becomes unavailable (or vice versa).
+      const unavailableIds = refs
+        .map(ref => ref?.fileId)
+        .filter(fileId => typeof fileId === 'string' && fileId && this.fileState(scope.dir, files[fileId]) === 'unavailable');
       const layout = {
         path: pathInfo.path,
         filesRelPath: pathInfo.filesRelPath,
         projectName: pathInfo.projectName ?? null,
         archived: pathInfo.archived === true,
         extensions: [...fileExtMap.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+        unavailable: [...new Set(unavailableIds)].sort(),
       };
       const layoutHash = canonicalHash(layout);
       const sourceHash = sha256(rawBytes);
@@ -1249,6 +1313,11 @@ export class BackupRepository {
         } catch (error) {
           errors.push({ category: 'markdown', message: sanitizeFailure(error) });
           continue;
+        }
+        for (const fileId of layout.unavailable) {
+          const ext = fileExtMap.get(fileId) ?? '';
+          content = content.split(`![image](${pathInfo.filesRelPath}/${fileId}${ext})`)
+            .join(`*[image ${fileId} permanently unavailable]*`);
         }
         const contentSha = sha256(Buffer.from(content, 'utf8'));
         let wrote = false;
@@ -2202,7 +2271,9 @@ export class BackupRepository {
       const digest = sha256(rawBytes);
       const snapshotValid = meta?.snapshot?.valid === true && expected !== null;
       if (snapshotValid && digest !== expected) { corrupt.push({ kind: 'conversation', id, reason: 'raw-hash-mismatch' }); continue; }
-      if (!snapshotValid) unverified.push({ kind: 'conversation', id, reason: meta ? 'snapshot-unverified' : 'metadata-missing' });
+      // An unverified snapshot is reported and omitted: the offline export
+      // contract is "verified bytes only", never a partial/unverified body.
+      if (!snapshotValid) { unverified.push({ kind: 'conversation', id, reason: meta ? 'snapshot-unverified' : 'metadata-missing' }); continue; }
       if (meta?.cloudMissing !== null && meta?.cloudMissing !== undefined) cloudMissing.push(id);
       conversations.push({ id, raw, meta, digest });
     }
@@ -2229,15 +2300,18 @@ export class BackupRepository {
       const entry = files[fileId];
       if (!entry) { missing.push({ kind: 'attachment', id: fileId, reason: 'not-in-repository' }); continue; }
       const state = this.fileState(scope.dir, entry);
-      if (state === 'valid' || state === 'unverified') {
+      if (state === 'valid') {
         const data = readVerified(entry);
         if (!data) { corrupt.push({ kind: 'attachment', id: fileId, reason: 'hash-or-size-mismatch' }); continue; }
-        if (state === 'unverified') unverified.push({ kind: 'attachment', id: fileId, reason: 'provenance-unverified' });
         const name = attachmentExportName(fileId, entry);
         includedFiles.set(fileId, name);
         add(`files/${name}`, data);
+      } else if (state === 'unverified') {
+        // Provenance is unproven (e.g. rebuilt from disk): report, never export.
+        unverified.push({ kind: 'attachment', id: fileId, reason: 'provenance-unverified' });
       } else if (state === 'corrupt') corrupt.push({ kind: 'attachment', id: fileId, reason: 'hash-or-size-mismatch' });
       else if (state === 'failed') missing.push({ kind: 'attachment', id: fileId, reason: 'download-failed' });
+      else if (state === 'unavailable') missing.push({ kind: 'attachment', id: fileId, reason: 'permanently-unavailable' });
       else missing.push({ kind: 'attachment', id: fileId, reason: 'file-missing' });
     }
 

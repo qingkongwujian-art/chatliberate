@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { extractFileReferences } from '../packages/core/dist/index.js';
 import { accountKey } from './backup-repository.mjs';
 
 // Pure verification helpers shared by scripts/verify-backup-setup.mjs and the
@@ -105,6 +106,9 @@ export function verifyRepositoryScope({ scope, workspaceDir, expectedEmail }) {
   const convRoot = path.join(workspaceDir, 'conversations');
   let snapshots = 0;
   const markdownPaths = new Set();
+  // Only attachment ids referenced by a verified raw snapshot belong to the
+  // verified set; orphan files.json entries are reported, never fatal.
+  const referenced = new Set();
   for (const id of directories(convRoot)) {
     if (id.startsWith('.')) continue;
     let meta;
@@ -115,6 +119,12 @@ export function verifyRepositoryScope({ scope, workspaceDir, expectedEmail }) {
     assert.equal(meta.id, id, `meta identity for ${id}`);
     assert.equal(meta.snapshot.bytes, raw.length, `raw byte count for ${id}`);
     assert.equal(meta.snapshot.sha256, sha256(raw), `raw sha256 for ${id}`);
+    try {
+      const conversation = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, ''));
+      for (const ref of extractFileReferences(conversation) ?? []) {
+        if (ref && typeof ref.fileId === 'string' && ref.fileId) referenced.add(ref.fileId);
+      }
+    } catch { /* hash checks above already proved byte integrity */ }
     if (typeof meta.markdown?.path === 'string' && meta.markdown.path) {
       const markdownFile = resolveInside(workspaceDir, meta.markdown.path);
       assert.ok(fs.existsSync(markdownFile), `markdown exists for ${id}`);
@@ -125,16 +135,28 @@ export function verifyRepositoryScope({ scope, workspaceDir, expectedEmail }) {
 
   const filesFile = path.join(workspaceDir, 'files.json');
   let fileCount = 0;
+  let unavailableFiles = 0;
+  let filesState = {};
   if (fs.existsSync(filesFile)) {
-    const state = readJson(filesFile);
-    for (const [id, entry] of Object.entries(state.files && typeof state.files === 'object' ? state.files : {})) {
-      assert.equal(entry.state, 'valid', `complete report keeps no ${entry.state} attachment (${id})`);
-      const file = resolveInside(workspaceDir, entry.path);
-      const bytes = fs.readFileSync(file);
-      assert.equal(entry.bytes, bytes.length, `attachment byte count for ${id}`);
-      assert.equal(entry.sha256, sha256(bytes), `attachment sha256 for ${id}`);
-      fileCount += 1;
-    }
+    const parsed = readJson(filesFile);
+    if (parsed.files && typeof parsed.files === 'object') filesState = parsed.files;
+  }
+  for (const [id, entry] of Object.entries(filesState)) {
+    // `unavailable` is a permanent cloud-side fact: allowed, but no bytes are
+    // required because none could ever be downloaded.
+    if (entry?.state === 'unavailable') { unavailableFiles += 1; continue; }
+    if (!referenced.has(id)) continue; // orphan entry: outside the verified set
+    assert.equal(entry.state, 'valid', `complete report keeps no ${entry.state} attachment (${id})`);
+    const file = resolveInside(workspaceDir, entry.path);
+    const bytes = fs.readFileSync(file);
+    assert.equal(entry.bytes, bytes.length, `attachment byte count for ${id}`);
+    assert.equal(entry.sha256, sha256(bytes), `attachment sha256 for ${id}`);
+    fileCount += 1;
+  }
+  // A verified snapshot that references an id with no files.json entry at all
+  // is a silent gap, not an orphan: it must fail a complete report.
+  for (const id of referenced) {
+    assert.ok(filesState[id], `verified snapshot attachment ${id} has a files.json entry`);
   }
 
   const indexFile = path.join(workspaceDir, 'INDEX.md');
@@ -157,7 +179,7 @@ export function verifyRepositoryScope({ scope, workspaceDir, expectedEmail }) {
     }
   }
 
-  return { workspaceId: scope.workspaceId, conversationCount: snapshots, fileCount, markdownCount: markdownPaths.size, indexLinks: links.length };
+  return { workspaceId: scope.workspaceId, conversationCount: snapshots, fileCount, unavailableFiles, markdownCount: markdownPaths.size, indexLinks: links.length };
 }
 
 export function findAutomaticReport(reportsDir) {
@@ -206,16 +228,19 @@ export function verifyRepositoryBackup({ root, expectedEmail }) {
 
   const accountsDir = path.join(repositoryRoot, 'accounts');
   const accountDirs = directories(accountsDir);
-  assert.equal(accountDirs.length, 1, 'repository holds exactly one account');
-  const account = readJson(path.join(accountsDir, accountDirs[0], 'account.json'));
-  assert.equal(accountDirs[0], accountKey(account.email), 'repository account directory matches its email');
+  // The repository may hold more than one account (rebinding history). The
+  // verifier only follows the bound account's directory.
+  const boundKey = accountKey(expectedEmail);
+  assert.ok(accountDirs.includes(boundKey), 'repository holds the bound account directory');
+  const account = readJson(path.join(accountsDir, boundKey, 'account.json'));
+  assert.equal(boundKey, accountKey(account.email), 'repository account directory matches its email');
   assert.equal(String(account.email ?? '').trim().toLowerCase(), expectedEmail.trim().toLowerCase(), 'report belongs to the bound account');
 
   assert.ok(Array.isArray(report.scopes) && report.scopes.length > 0, 'report lists its scopes');
   const workspaces = [];
   const owners = new Map();
   for (const scope of report.scopes) {
-    const workspaceDir = path.join(accountsDir, accountDirs[0], 'workspaces', scope.workspaceId);
+    const workspaceDir = path.join(accountsDir, boundKey, 'workspaces', scope.workspaceId);
     assert.ok(fs.existsSync(path.join(workspaceDir, 'workspace.json')), `workspace ${scope.workspaceId} exists in the repository`);
     workspaces.push(verifyRepositoryScope({ scope, workspaceDir, expectedEmail }));
     for (const id of directories(path.join(workspaceDir, 'conversations'))) {
@@ -230,7 +255,7 @@ export function verifyRepositoryBackup({ root, expectedEmail }) {
 
   const automatic = findAutomaticReport(reportsDir);
   assert.equal(typeof automatic.runId, 'string');
-  const chatSamples = workspaces.flatMap(workspace => collectChatSamples(path.join(accountsDir, accountDirs[0], 'workspaces', workspace.workspaceId)));
+  const chatSamples = workspaces.flatMap(workspace => collectChatSamples(path.join(accountsDir, boundKey, 'workspaces', workspace.workspaceId)));
   assertNoChatContent(fs.readFileSync(latest.reportPath, 'utf8'), chatSamples, 'run report');
   assertNoChatContent(JSON.stringify(latest), chatSamples, 'latest-success');
 

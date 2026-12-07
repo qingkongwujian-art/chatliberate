@@ -34,9 +34,9 @@
 
 每次运行都完整扫描会话索引，但只为新增、变化或不确定的记录获取详情；健康且未变化的会话详情请求为 0。附件按 scope 内 ID 去重，只补取缺失或损坏的附件；未变化时附件请求同样为 0。Memory/Custom Instructions 每次获取，只有内容变化才写入，失败保留上一次有效文件。每次运行都写一份 `repository/reports/<runId>.json`，包含 scanned/new/updated/skipped/uncertain/forced/failed/cloudMissing、index/detail/attachment/auxiliary 请求数、耗时和脱敏错误。
 
-只有全部工作区、索引对账、聊天和附件都通过的全范围运行，才会更新 `latest-success.json`。部分成功、附件失败、身份不符或索引不完整会保留已保存的有效数据并明确标为 partial/failed；此时不要当作完整成功。`status.json` 是最近状态，日志不含标题、正文、令牌或 URL。
+只有全部工作区、索引对账、聊天和附件都通过的全范围运行，才会更新 `latest-success.json`。部分成功、附件下载失败、身份不符或索引不完整会保留已保存的有效数据并明确标为 partial/failed；此时不要当作完整成功。附件若被服务器永久拒绝（404/410），会记录为 `unavailable` 并在报告中列出，但不会阻塞完整成功。`status.json` 是最近状态，日志不含标题、正文、令牌或 URL。
 
-旧 `runs/` 目录会经校验后以只读方式导入仓库（可信数据才导入，源文件哈希不变，重复导入幂等）；旧目录本身从不删除或改写。日常运行不生成 `runs/`、`conversations.json` 聚合文件或 ZIP；ZIP 仅在设置页按需导出到 `<root>/exports/`。
+首次初始化仓库（`repository/schema.json` 尚不存在）时会自动执行一次旧数据导入：`runs/` 与 `repository/imports/*.zip` 经校验后以只读方式导入仓库（可信数据才导入，源文件哈希不变，重复导入幂等）；导入失败只记录日志，不会阻塞新的备份。旧目录本身从不删除或改写。日常运行不生成 `runs/`、`conversations.json` 聚合文件或 ZIP；ZIP 仅在设置页按需导出到 `<root>/exports/`。
 
 ## 首次使用：在当前 Edge 中完成
 

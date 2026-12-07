@@ -30,7 +30,9 @@ if(fs.existsSync(diagnosticsFile)){
   assert.equal(diagnostics.restoredWorkspace,diagnostics.sessionWorkspace,'workspace selection restored');
 }
 const scheduleFile=path.join(setup,'schedule-verification.json');
-const scheduleEvidence=fs.existsSync(scheduleFile)?readJson(scheduleFile):JSON.parse(fs.readFileSync(diagnosticsFile,'utf8'));
+const hasSchedule=fs.existsSync(scheduleFile);
+if(!hasSchedule&&!fs.existsSync(diagnosticsFile))throw new Error('No schedule evidence: run a backup from the extension once so setup/schedule-verification.json (or setup/workspace-diagnostics.json) exists');
+const scheduleEvidence=hasSchedule?readJson(scheduleFile):readJson(diagnosticsFile);
 // Reads the current repository report schema, falling back to the legacy runs
 // manifest/verification layout when latest-success still points at a runDir.
 const state=verifyBackupState({root,expectedEmail:config.expectedEmail});
@@ -46,7 +48,7 @@ const report={
   latestRunDir:state.latestRun.runDir??state.latestRun.reportPath,
   automaticRunDir:state.automaticRun.runDir??state.automaticRun.reportPath,
   retainedRunCount:state.retainedRunCount,uniqueConversations:state.uniqueConversations,
-  workspaces:state.workspaces,tests:{core:30,backup:12},
+  workspaces:state.workspaces,
 };
 // The verification output itself must never copy chat content.
 assertNoChatContent(JSON.stringify(report),state.chatSamples??[],'setup verification output');

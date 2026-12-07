@@ -106,7 +106,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
   const chatPage=sender.url?.startsWith('https://chatgpt.com/');
   if(message.type==='backup-native' && chatPage) {
     // Binding/settings are available only from our own options page.
-    if(!['config','begin','workspace','chunk','progress','finish-workspace','finish','abort','repo-begin','repo-import','inventory','index-page','plan','conversation-refs','conversation-commit','aux','workspace-finish','run-finish'].includes(message.op)) {
+    if(!['config','begin','workspace','chunk','progress','finish-workspace','finish','abort','repo-begin','index-page','plan','conversation-refs','conversation-commit','file-unavailable','aux','workspace-finish','run-finish'].includes(message.op)) {
       respond({ok:false,error:'Operation not allowed'});return;
     }
     const {type,op,...args}=message;

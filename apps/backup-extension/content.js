@@ -165,6 +165,8 @@ async function inventoryWorkspace(session, workspaceId, throttle, errors) {
 }
 
 function attachmentNeedsRepair(state) {
+  // `unavailable` is a permanent negative fact (404/410): retrying it every run
+  // would only burn requests, so it is surfaced in reports instead.
   return state === undefined || state === null
     || ['missing','failed','corrupt','unverified'].includes(state);
 }
@@ -172,7 +174,12 @@ function attachmentNeedsRepair(state) {
 async function downloadReference(session, workspaceId, ref, throttle) {
   await throttle.wait();
   const downloaded = await downloadFile(session, ref);
-  if (!downloaded) throw new Error(`Attachment unavailable (${ref.fileId})`);
+  if (downloaded && 'unavailable' in downloaded) {
+    // Permanent failure: record it once so the host/plan stop retrying.
+    await send('file-unavailable',{ workspaceId, id:ref.fileId, reason:downloaded.reason });
+    return;
+  }
+  if (!downloaded || !('data' in downloaded)) throw new Error(`Attachment unavailable (${ref.fileId})`);
   const bytes = downloaded.data;
   const digest = await sha256(bytes);
   await transfer(workspaceId,'file',ref.fileId,bytes,{
