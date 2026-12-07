@@ -17,3 +17,15 @@ A portable archive produced from the Backup Repository independently of a backup
 **Cloud-missing Conversation**:
 A locally retained conversation no longer present in a successful, complete cloud listing. Absence alone does not prove deletion.
 _Avoid_: Deleted local conversation
+
+**Conversation Index**:
+The cloud listing of conversation identities and summary metadata within a workspace.
+
+**Conversation Snapshot**:
+The latest locally preserved complete raw conversation message tree and its metadata.
+
+**Backup Scope**:
+The distinct user and workspace identity to which backed-up data belongs.
+
+**Legacy ZIP Import**:
+Initialization of a Backup Repository from a previous ChatLiberate export, subject to identity and freshness validation.
