@@ -8,7 +8,7 @@
 
 **Blocked by:** 01-durable-repository.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q7,Q12,Q14,Q15,Q16; T03,T04,T05
 
