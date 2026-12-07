@@ -215,10 +215,17 @@ export class BackupHost {
       const part = safeJoin(scopeDir, 'conversations', id, '.raw.part');
       if (!fs.existsSync(part)) throw new Error('Transfer is incomplete');
       const buffer = fs.readFileSync(part);
-      const item = this.repository.commitConversation({ email: run.email, workspaceId, id, summary: m.summary ?? {}, sha256: m.sha256, bytes: m.bytes, buffer });
-      fs.rmSync(part, { force: true });
-      run.transfers.delete(`${workspaceId}:conversation:${id}`);
-      return { ok: true, item };
+      try {
+        const item = this.repository.commitConversation({ email: run.email, workspaceId, id, summary: m.summary ?? {}, sha256: m.sha256, bytes: m.bytes, buffer });
+        fs.rmSync(part, { force: true });
+        run.transfers.delete(`${workspaceId}:conversation:${id}`);
+        return { ok: true, item };
+      } catch (error) {
+        // A failed commit must not leave the transfer marked complete: the
+        // client may retry from offset 0, which overwrites the part file.
+        run.transfers.delete(`${workspaceId}:conversation:${id}`);
+        throw error;
+      }
     }
     if (m.op === 'workspace-finish' && this.repoRun) {
       const run = this.repoRun;
@@ -413,10 +420,15 @@ export class BackupHost {
     if (!m.last) return { ok: true };
     if (m.kind === 'file') {
       const buffer = fs.readFileSync(temp);
-      const entry = this.repository.commitFile({ email: run.email, workspaceId, id, buffer, meta: m.meta ?? {} });
-      fs.rmSync(temp, { force: true });
-      run.transfers.delete(key);
-      return { ok: true, file: entry };
+      try {
+        const entry = this.repository.commitFile({ email: run.email, workspaceId, id, buffer, meta: m.meta ?? {} });
+        fs.rmSync(temp, { force: true });
+        run.transfers.delete(key);
+        return { ok: true, file: entry };
+      } catch (error) {
+        run.transfers.delete(key);
+        throw error;
+      }
     }
     return { ok: true };
   }

@@ -96,6 +96,10 @@ test('failed swap rejects the commit and keeps the previous snapshot readable', 
   assert.doesNotMatch(JSON.stringify(inventory.items), /Version Two/);
   assert.equal(fs.existsSync(path.join(scopeDir, 'conversations', 'transacted', 'raw.previous.json')), false);
 
+  // A retry may resend the bytes from offset 0; the failed transfer must not
+  // be left marked complete.
+  sendConversation(failing, 'personal', conversation('transacted', { title: 'Version Two', update_time: 1700000200 }));
+
   delete faults.beforeSwapMeta;
   const retried = failing.handle({ op: 'conversation-commit', workspaceId: 'personal', id: 'transacted', summary: { updateTime: 1700000200, title: 'Version Two' }, ...sentV2 });
   assert.equal(retried.item.title, 'Version Two');
