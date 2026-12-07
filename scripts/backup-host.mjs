@@ -194,6 +194,28 @@ export class BackupHost {
         throw error;
       }
     }
+    if (m.op === 'repo-import') {
+      if (this.runDir || this.repoRun) throw new Error('Backup is already running');
+      const c = json(this.configFile);
+      if (!c.expectedEmail || typeof c.expectedEmail !== 'string') throw new Error('Wrong account or account not bound');
+      const email = typeof m.email === 'string' && m.email.trim() ? m.email.trim() : c.expectedEmail.trim();
+      if (email.toLowerCase() !== c.expectedEmail.trim().toLowerCase()) throw new Error('Wrong account or account not bound');
+      this.acquireLock();
+      try {
+        const repository = new BackupRepository(this.root, this.repositoryOptions());
+        repository.ensure();
+        // Finish or roll back any interrupted transfer before migrating data.
+        repository.recoverAll();
+        const result = repository.importLegacy({
+          email: c.expectedEmail.trim(),
+          zipMappings: Array.isArray(m.zipMappings) ? m.zipMappings : [],
+        });
+        this.log('repository-imported', { imported: result.imported, skipped: result.skipped, quarantine: result.quarantine.length });
+        return result;
+      } finally {
+        this.releaseLock();
+      }
+    }
     if (m.op === 'inventory') {
       const c = json(this.configFile);
       if (!c.expectedEmail || typeof m.email !== 'string' || c.expectedEmail.trim().toLowerCase() !== m.email.trim().toLowerCase()) throw new Error('Wrong account or account not bound');

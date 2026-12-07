@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { unzipSync } from 'fflate';
 import { extractFileReferences } from '../packages/core/dist/index.js';
 
 export const SCHEMA_VERSION = 1;
 const SAFE = /^[a-zA-Z0-9_-]{1,180}$/;
 const TEMP_SUFFIX = '.tmp';
+const IMPORT_SCHEMA_VERSION = 1;
+const ZIP_LIMITS = { entryBytes: 50 * 1024 * 1024, totalBytes: 500 * 1024 * 1024, entries: 10000 };
 
 function segment(value) {
   if (typeof value !== 'string' || !SAFE.test(value)) throw new Error('Unsafe or missing identifier');
@@ -21,6 +24,52 @@ function resolveWithin(base, ...parts) {
   return target;
 }
 export const accountKey = (email) => createHash('sha256').update(String(email).trim().toLowerCase()).digest('hex').slice(0, 24);
+
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// ZIP entry names must stay inside the extraction scope. Absolute paths, drive
+// letters, backslashes (Windows traversal) and `..` segments are rejected before
+// any bytes are decompressed.
+function zipEntryNameSafe(name) {
+  if (typeof name !== 'string' || !name || name.includes('\0')) return false;
+  if (name.startsWith('/') || /^[A-Za-z]:/.test(name)) return false;
+  if (name.includes('\\')) return false;
+  const parts = name.split('/');
+  const last = parts.pop();
+  if (last === '') return parts.length > 0 && parts.every(part => part !== '' && part !== '.' && part !== '..');
+  return [last, ...parts].every(part => part !== '' && part !== '.' && part !== '..');
+}
+
+// Fingerprint of the files an import actually consumes. Markdown, reports and
+// other derived run artifacts are deliberately excluded: they are large and do
+// not carry snapshot identity. Directory mtime is never used as a timestamp.
+function fingerprintPathIncluded(relative) {
+  const parts = relative.split('/');
+  if (parts.length === 1) return ['manifest.json', 'conversation-index.json', 'verification.json', 'export-stats.json'].includes(parts[0]);
+  if (parts.length >= 3 && parts[1] === 'raw') return relative.endsWith('.json');
+  if (parts.length >= 3 && parts[1] === 'files') return true;
+  return false;
+}
+function fingerprintTree(baseDir) {
+  const hash = createHash('sha256');
+  const walk = (relative) => {
+    const dir = relative ? path.join(baseDir, ...relative.split('/')) : baseDir;
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      // Never follow symlinks out of the source tree.
+      if (entry.isSymbolicLink()) continue;
+      const childRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) { walk(childRelative); continue; }
+      if (!entry.isFile() || !fingerprintPathIncluded(childRelative)) continue;
+      const data = fs.readFileSync(path.join(baseDir, ...childRelative.split('/')));
+      hash.update(`${childRelative}\0${data.length}\0`);
+      hash.update(data);
+    }
+  };
+  walk('');
+  return hash.digest('hex');
+}
 
 function fileExtension(meta = {}) {
   const ext = meta.fileName ? path.extname(meta.fileName) : '';
@@ -92,6 +141,7 @@ export class BackupRepository {
 
   ensure() {
     fs.mkdirSync(this.dir, { recursive: true });
+    fs.mkdirSync(resolveWithin(this.dir, 'imports'), { recursive: true });
     const schemaFile = resolveWithin(this.dir, 'schema.json');
     if (!fs.existsSync(schemaFile)) {
       const now = new Date().toISOString();
@@ -286,6 +336,18 @@ export class BackupRepository {
     } catch {
       return this.rebuildCatalog(scope);
     }
+  }
+
+  readMeta(email, workspaceId, id) {
+    segment(id);
+    let scope;
+    try { scope = this.scope(email, workspaceId); } catch { return null; }
+    const file = resolveWithin(scope.dir, 'conversations', id, 'meta.json');
+    if (!fs.existsSync(file)) return null;
+    try {
+      const value = readJson(file);
+      return value && value.schemaVersion === SCHEMA_VERSION && value.id === id ? value : null;
+    } catch { return null; }
   }
 
   /* ---------- conversation transaction + recovery helpers ---------- */
@@ -494,7 +556,7 @@ export class BackupRepository {
     return changed;
   }
 
-  commitConversation({ email, workspaceId, id, summary = {}, sha256, bytes, buffer } = {}) {
+  commitConversation({ email, workspaceId, id, summary = {}, sha256, bytes, buffer, freshness, importedFrom, listing: listingOverride, fetchedAt: fetchedAtOverride } = {}) {
     const scope = this.scope(email, workspaceId);
     segment(id);
     if (!Buffer.isBuffer(buffer)) throw new Error('Invalid conversation buffer');
@@ -513,11 +575,24 @@ export class BackupRepository {
       projectName: summaryValue.projectName ?? summaryValue.project_name ?? null,
       seenAt: new Date().toISOString(),
     };
+    // Optional additive listing override (legacy import supplies index values).
+    if (listingOverride && typeof listingOverride === 'object') {
+      for (const [key, alias] of [['updateTime', 'update_time'], ['title', 'title'], ['archived', 'is_archived'], ['projectId', 'project_id'], ['projectName', 'project_name'], ['seenAt', 'seen_at']]) {
+        const value = listingOverride[key] ?? listingOverride[alias];
+        if (value === undefined) continue;
+        listing[key] = key === 'archived' ? value === true : value;
+      }
+    }
     listing.hash = listingHash(listing);
 
     const createTime = conversation.create_time ?? null;
     const updateTime = conversation.update_time ?? listing.updateTime ?? null;
-    const fetchedAt = new Date().toISOString();
+    const fetchedAt = typeof fetchedAtOverride === 'string' && fetchedAtOverride ? fetchedAtOverride : new Date().toISOString();
+    const freshnessValue = freshness && typeof freshness === 'object' ? freshness : {};
+    const trusted = freshnessValue.trusted === true;
+    const reason = typeof freshnessValue.reason === 'string' && freshnessValue.reason.trim()
+      ? freshnessValue.reason.trim()
+      : (trusted ? 'verified' : 'pending-index-reconciliation');
     const meta = {
       schemaVersion: SCHEMA_VERSION,
       id,
@@ -526,11 +601,20 @@ export class BackupRepository {
       updateTime,
       listing,
       snapshot: { sha256: digest, bytes: buffer.length, fetchedAt, valid: true },
-      freshness: { trusted: false, reason: 'pending-index-reconciliation' },
+      freshness: { trusted, reason },
       cloudMissing: null,
       markdown: null,
-      updatedAt: fetchedAt,
+      updatedAt: new Date().toISOString(),
     };
+    // Additive provenance only: imported snapshots keep their normal snapshot
+    // fields so the next cloud listing still reconciles them normally.
+    if (importedFrom && typeof importedFrom === 'object') {
+      meta.importedFrom = {
+        kind: typeof importedFrom.kind === 'string' ? importedFrom.kind : 'legacy',
+        source: typeof importedFrom.source === 'string' ? importedFrom.source : null,
+        at: typeof importedFrom.at === 'string' ? importedFrom.at : new Date().toISOString(),
+      };
+    }
 
     // Read shared state before staging: a catalog rebuild must never run after
     // the swap and delete the previous-version backup mid-transaction.
@@ -592,7 +676,7 @@ export class BackupRepository {
     }
   }
 
-  commitFile({ email, workspaceId, id, buffer, meta = {} } = {}) {
+  commitFile({ email, workspaceId, id, buffer, meta = {}, verified = true } = {}) {
     const scope = this.scope(email, workspaceId);
     segment(id);
     if (!Buffer.isBuffer(buffer)) throw new Error('Invalid file buffer');
@@ -637,9 +721,9 @@ export class BackupRepository {
       sha256: digest,
       contentType: metaValue.contentType ?? 'application/octet-stream',
       fileName: metaValue.fileName ?? path.basename(relative),
-      state: 'valid',
+      state: verified === false ? 'unverified' : 'valid',
       fetchedAt: now,
-      verifiedAt: now,
+      verifiedAt: verified === false ? null : now,
     };
     try {
       this.fault('beforeFilesWrite', { kind: 'file', id, file: filesFile, phase: 'files' });
@@ -804,6 +888,576 @@ export class BackupRepository {
       }
     }
     return { removed, recovered };
+  }
+
+  /* ---------- legacy import ---------- */
+
+  readImportLedger(file) {
+    if (fs.existsSync(file)) {
+      try {
+        const value = readJson(file);
+        if (value && value.schemaVersion === IMPORT_SCHEMA_VERSION && value.sources && typeof value.sources === 'object') {
+          return { schemaVersion: IMPORT_SCHEMA_VERSION, sources: { ...value.sources } };
+        }
+      } catch { /* unreadable ledger: start a fresh one */ }
+    }
+    return { schemaVersion: IMPORT_SCHEMA_VERSION, sources: {} };
+  }
+
+  readImportQuarantine(file) {
+    if (!fs.existsSync(file)) return [];
+    try {
+      const value = readJson(file);
+      if (Array.isArray(value)) return value.filter(item => item && typeof item.source === 'string' && typeof item.reason === 'string');
+    } catch { /* unreadable list: rebuild from this run */ }
+    return [];
+  }
+
+  // Keep the catalog consistent with a durable pair that the import chose not
+  // to rewrite (for example after a crash between the pair swap and the catalog
+  // update). This never changes the snapshot itself.
+  syncCatalogEntry(scope, meta) {
+    if (!meta) return;
+    const item = this.inventoryItem(meta, scope.dir, this.readFiles(scope));
+    if (!item) return;
+    const catalog = this.readCatalog(scope);
+    const existing = catalog.conversations[item.id];
+    if (existing && JSON.stringify(existing) === JSON.stringify(item)) return;
+    catalog.conversations[item.id] = item;
+    atomicWriteJson(resolveWithin(scope.dir, 'catalog.json'), catalog);
+  }
+
+  // Import a snapshot only when it is strictly newer than a valid existing one.
+  // Equal, unknown or older versions never overwrite durable data.
+  importConversationIfNewer({ scope, id, buffer, raw, listing, freshness, importedFrom, fetchedAt }) {
+    const digest = sha256(buffer);
+    const conversationDir = resolveWithin(scope.dir, 'conversations', id);
+    const existing = this.inspectConversationPair(resolveWithin(conversationDir, 'raw.json'), resolveWithin(conversationDir, 'meta.json'), id);
+    if (existing.pairValid) {
+      if (existing.rawSha256 === digest) {
+        this.syncCatalogEntry(scope, existing.meta);
+        return { status: 'skipped', reason: 'same-bytes' };
+      }
+      const existingUpdate = existing.meta?.updateTime;
+      const incomingUpdate = raw?.update_time;
+      if (typeof existingUpdate !== 'number' || typeof incomingUpdate !== 'number' || incomingUpdate <= existingUpdate) {
+        this.syncCatalogEntry(scope, existing.meta);
+        return { status: 'skipped', reason: 'not-newer' };
+      }
+    }
+    this.commitConversation({
+      email: scope.email,
+      workspaceId: scope.workspaceId,
+      id,
+      summary: listing,
+      sha256: digest,
+      bytes: buffer.length,
+      buffer,
+      freshness,
+      importedFrom,
+      fetchedAt,
+    });
+    return { status: 'imported' };
+  }
+
+  verifiedAttachment(wsDir, info) {
+    if (!info || typeof info.path !== 'string') return null;
+    let file;
+    try { file = resolveWithin(wsDir, info.path); } catch { return null; }
+    let stat;
+    try { stat = fs.statSync(file); } catch { return null; }
+    if (!stat.isFile()) return null;
+    let data;
+    try { data = fs.readFileSync(file); } catch { return null; }
+    if (!Number.isInteger(info.bytes) || info.bytes !== data.length) return null;
+    if (typeof info.sha256 !== 'string' || info.sha256.trim().toLowerCase() !== sha256(data)) return null;
+    return { data, fileName: path.basename(file) };
+  }
+
+  // Trust only attachments whose recorded size and hash match the disk bytes.
+  // Unreferenced source files are counted and left untouched, never copied.
+  importRunAttachments({ email, workspaceId, wsDir, scope, verificationFiles, referenced }) {
+    const disk = new Map();
+    for (const entry of safeReaddir(resolveWithin(wsDir, 'files'))) {
+      if (!entry.isFile() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+      const dot = entry.name.indexOf('.');
+      const fileId = dot > 0 ? entry.name.slice(0, dot) : entry.name;
+      if (!SAFE.test(fileId) || disk.has(fileId)) continue;
+      disk.set(fileId, resolveWithin(wsDir, 'files', entry.name));
+    }
+    const repositoryFiles = this.readFiles(scope);
+    const candidates = new Set([...Object.keys(verificationFiles), ...referenced]);
+    const valid = new Set();
+    const unverified = new Set();
+    const missing = new Set();
+    let imported = 0;
+    let missingCount = 0;
+    for (const fileId of candidates) {
+      if (!SAFE.test(fileId)) { missing.add(fileId); missingCount += 1; continue; }
+      const info = verificationFiles[fileId];
+      let data = null;
+      let fileName = null;
+      let verified = false;
+      if (info !== undefined) {
+        const checked = this.verifiedAttachment(wsDir, info);
+        if (!checked) { missing.add(fileId); missingCount += 1; continue; }
+        data = checked.data;
+        fileName = checked.fileName;
+        verified = true;
+      } else if (disk.has(fileId)) {
+        try { data = fs.readFileSync(disk.get(fileId)); } catch { data = null; }
+        if (!data) { missing.add(fileId); missingCount += 1; continue; }
+        fileName = path.basename(disk.get(fileId));
+      } else {
+        missing.add(fileId); missingCount += 1; continue;
+      }
+      const digest = sha256(data);
+      const existing = repositoryFiles[fileId];
+      if (existing && existing.state === 'valid' && existing.sha256 === digest && existing.bytes === data.length) {
+        valid.add(fileId);
+        continue;
+      }
+      try {
+        this.commitFile({
+          email,
+          workspaceId,
+          id: fileId,
+          buffer: data,
+          meta: { fileName, contentType: 'application/octet-stream', bytes: data.length, sha256: digest },
+          verified,
+        });
+        if (verified) valid.add(fileId); else unverified.add(fileId);
+        imported += 1;
+      } catch {
+        missing.add(fileId);
+        missingCount += 1;
+      }
+    }
+    const orphanCount = [...disk.keys()].filter(fileId => !candidates.has(fileId)).length;
+    return { valid, unverified, missing, imported, missingCount, orphanCount };
+  }
+
+  importRunSource({ source, runDir, email, report, ledger, record, saveLedger, saveQuarantine }) {
+    let fingerprint;
+    try { fingerprint = fingerprintTree(runDir); } catch {
+      record(source, 'source-unreadable');
+      ledger.sources[source] = { kind: 'run', fingerprint: null, status: 'failed', imported: 0, skipped: 0, at: new Date().toISOString() };
+      saveLedger(); saveQuarantine();
+      report.sources.push({ source, kind: 'run', status: 'failed', imported: 0, skipped: 0 });
+      return;
+    }
+    let manifest = null;
+    try { manifest = readJson(resolveWithin(runDir, 'manifest.json')); } catch { manifest = null; }
+    if (!manifest || typeof manifest !== 'object' || typeof manifest.email !== 'string' || !manifest.email.trim()) {
+      record(source, 'missing-identity');
+      ledger.sources[source] = { kind: 'run', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+      saveLedger(); saveQuarantine();
+      report.sources.push({ source, kind: 'run', status: 'quarantined', imported: 0, skipped: 0 });
+      return;
+    }
+    if (manifest.email.trim().toLowerCase() !== email.toLowerCase()) {
+      record(source, 'identity-mismatch');
+      ledger.sources[source] = { kind: 'run', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+      saveLedger(); saveQuarantine();
+      report.sources.push({ source, kind: 'run', status: 'quarantined', imported: 0, skipped: 0 });
+      return;
+    }
+    const before = ledger.sources[source];
+    if (before && before.fingerprint === fingerprint && before.status === 'complete') {
+      let skippedCount = 0;
+      const known = Array.isArray(manifest.accounts) ? manifest.accounts : Array.isArray(manifest.workspaces) ? manifest.workspaces : [];
+      for (const account of known) {
+        const workspaceId = typeof account === 'string' ? account : account?.id;
+        if (typeof workspaceId !== 'string' || !SAFE.test(workspaceId)) continue;
+        for (const entry of safeReaddir(resolveWithin(runDir, workspaceId, 'raw'))) {
+          if (entry.isFile() && entry.name.endsWith('.json')) skippedCount += 1;
+        }
+      }
+      report.skipped += skippedCount;
+      report.sources.push({ source, kind: 'run', status: 'skipped', imported: 0, skipped: skippedCount });
+      return;
+    }
+    const known = Array.isArray(manifest.accounts) ? manifest.accounts : Array.isArray(manifest.workspaces) ? manifest.workspaces : [];
+    const scopes = [];
+    for (const account of known) {
+      const workspaceId = typeof account === 'string' ? account : account?.id;
+      if (typeof workspaceId !== 'string' || !SAFE.test(workspaceId)) {
+        record(source, 'unsafe-workspace-id');
+        ledger.sources[source] = { kind: 'run', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+        saveLedger(); saveQuarantine();
+        report.sources.push({ source, kind: 'run', status: 'quarantined', imported: 0, skipped: 0 });
+        return;
+      }
+      scopes.push({ id: workspaceId, name: typeof account === 'object' && account && typeof account.name === 'string' ? account.name : null });
+    }
+    ledger.sources[source] = { kind: 'run', fingerprint, status: 'running', imported: 0, skipped: 0, at: new Date().toISOString() };
+    saveLedger();
+    let sourceImported = 0;
+    let sourceSkipped = 0;
+    let sourceQuarantined = false;
+    let attachmentImported = 0;
+    let attachmentMissing = 0;
+    let orphanTotal = 0;
+    for (const workspace of scopes) {
+      let wsDir;
+      try { wsDir = resolveWithin(runDir, workspace.id); } catch { continue; }
+      if (!fs.existsSync(wsDir)) continue;
+      let verification = null;
+      try {
+        const value = readJson(resolveWithin(wsDir, 'verification.json'));
+        if (value && typeof value === 'object') verification = value;
+      } catch { verification = null; }
+      let index = [];
+      try {
+        const value = readJson(resolveWithin(wsDir, 'conversation-index.json'));
+        if (Array.isArray(value)) index = value;
+      } catch { index = []; }
+      const indexMap = new Map();
+      for (const item of index) {
+        const id = item?.id;
+        if (typeof id === 'string' && SAFE.test(id) && !indexMap.has(id)) indexMap.set(id, item);
+      }
+      const rawDir = resolveWithin(wsDir, 'raw');
+      const records = [];
+      for (const entry of safeReaddir(rawDir)) {
+        if (!entry.isFile() || entry.isSymbolicLink() || entry.name.startsWith('.') || !entry.name.endsWith('.json')) continue;
+        const rawFile = resolveWithin(rawDir, entry.name);
+        const id = entry.name.slice(0, -5);
+        let buffer;
+        let raw;
+        try {
+          buffer = fs.readFileSync(rawFile);
+          raw = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''));
+        } catch { record(`${source}/${workspace.id}/raw/${entry.name}`, 'raw-invalid'); sourceQuarantined = true; continue; }
+        if (!SAFE.test(id) || !raw || typeof raw !== 'object' || (raw.conversation_id ?? raw.id) !== id || !raw.mapping || typeof raw.mapping !== 'object') {
+          record(`${source}/${workspace.id}/raw/${entry.name}`, 'raw-invalid');
+          sourceQuarantined = true;
+          continue;
+        }
+        records.push({ id, raw, buffer, rawFile });
+      }
+      const verificationFiles = verification?.files && typeof verification.files === 'object' ? verification.files : {};
+      const hasFiles = safeReaddir(resolveWithin(wsDir, 'files')).some(entry => entry.isFile() && !entry.name.startsWith('.'));
+      if (!records.length && !Object.keys(verificationFiles).length && !hasFiles) continue;
+      const scope = this.openScope({ email, workspaceId: workspace.id, name: workspace.name });
+      const referenced = new Set();
+      for (const item of records) {
+        for (const ref of extractFileReferences(item.raw)) {
+          if (ref && typeof ref.fileId === 'string') referenced.add(ref.fileId);
+        }
+      }
+      const attachments = this.importRunAttachments({ email, workspaceId: workspace.id, wsDir, scope, verificationFiles, referenced });
+      attachmentImported += attachments.imported;
+      attachmentMissing += attachments.missingCount;
+      orphanTotal += attachments.orphanCount;
+      for (const item of records) {
+        const refs = extractFileReferences(item.raw);
+        const allAttachmentsValid = refs.every(ref => typeof ref.fileId === 'string' && attachments.valid.has(ref.fileId));
+        const indexEntry = indexMap.get(item.id) ?? null;
+        const indexUpdate = indexEntry
+          ? (typeof indexEntry.update_time === 'number' ? indexEntry.update_time : (typeof indexEntry.updateTime === 'number' ? indexEntry.updateTime : null))
+          : null;
+        const indexTitle = indexEntry ? (indexEntry.title ?? null) : null;
+        const indexMatch = !!indexEntry && typeof item.raw.update_time === 'number' && indexUpdate === item.raw.update_time && indexTitle === (item.raw.title ?? null);
+        let freshness;
+        if (manifest.state !== 'complete' || verification?.state !== 'complete') freshness = { trusted: false, reason: 'legacy-partial' };
+        else if (!indexMatch || !allAttachmentsValid) freshness = { trusted: false, reason: 'legacy-untrusted' };
+        else freshness = { trusted: true, reason: 'legacy-verified' };
+        const listing = {
+          updateTime: indexEntry ? indexUpdate : (item.raw.update_time ?? null),
+          title: indexEntry ? indexTitle : (item.raw.title ?? null),
+          archived: indexEntry ? indexEntry.is_archived === true : item.raw.is_archived === true,
+          projectId: item.raw._projectId ?? item.raw.gizmo_id ?? null,
+          projectName: item.raw.projectName ?? null,
+        };
+        let fetchedAt;
+        try { fetchedAt = fs.statSync(item.rawFile).mtime.toISOString(); } catch { fetchedAt = undefined; }
+        const outcome = this.importConversationIfNewer({
+          scope,
+          id: item.id,
+          buffer: item.buffer,
+          raw: item.raw,
+          listing,
+          freshness,
+          importedFrom: { kind: 'run', source, at: new Date().toISOString() },
+          fetchedAt,
+        });
+        if (outcome.status === 'imported') { report.imported += 1; sourceImported += 1; }
+        else { report.skipped += 1; sourceSkipped += 1; }
+      }
+    }
+    let after = null;
+    try { after = fingerprintTree(runDir); } catch { after = null; }
+    let status = 'complete';
+    if (after === null) { record(source, 'source-unreadable'); status = 'partial'; }
+    else if (after !== fingerprint) { record(source, 'source-changed'); status = 'quarantined'; }
+    else if (sourceQuarantined || attachmentMissing > 0) status = 'partial';
+    ledger.sources[source] = { kind: 'run', fingerprint, status, imported: sourceImported, skipped: sourceSkipped, at: new Date().toISOString() };
+    saveLedger();
+    saveQuarantine();
+    report.sources.push({
+      source,
+      kind: 'run',
+      status,
+      imported: sourceImported,
+      skipped: sourceSkipped,
+      attachments: { imported: attachmentImported, missing: attachmentMissing },
+      orphans: orphanTotal,
+    });
+  }
+
+  importZipSource({ source, zipFile, email, mappings, report, ledger, record, saveLedger, saveQuarantine }) {
+    let bytes;
+    try { bytes = fs.readFileSync(zipFile); } catch {
+      record(source, 'source-unreadable');
+      ledger.sources[source] = { kind: 'zip', fingerprint: null, status: 'failed', imported: 0, skipped: 0, at: new Date().toISOString() };
+      saveLedger(); saveQuarantine();
+      report.sources.push({ source, kind: 'zip', status: 'failed', imported: 0, skipped: 0 });
+      return;
+    }
+    const fingerprint = sha256(bytes);
+    const before = ledger.sources[source];
+    if (before && before.fingerprint === fingerprint && before.status === 'complete') {
+      report.sources.push({ source, kind: 'zip', status: 'skipped', imported: 0, skipped: 0 });
+      return;
+    }
+    ledger.sources[source] = { kind: 'zip', fingerprint, status: 'running', imported: 0, skipped: 0, at: new Date().toISOString() };
+    saveLedger();
+    let files = null;
+    let unsafe = false;
+    let parseError = false;
+    let count = 0;
+    let total = 0;
+    try {
+      files = unzipSync(new Uint8Array(bytes), {
+        filter: (file) => {
+          count += 1;
+          if (count > ZIP_LIMITS.entries) { unsafe = true; return false; }
+          if (!zipEntryNameSafe(file.name)) { unsafe = true; return false; }
+          const size = Number(file.originalSize);
+          if (!Number.isFinite(size) || size < 0 || size > ZIP_LIMITS.entryBytes) { unsafe = true; return false; }
+          total += size;
+          if (total > ZIP_LIMITS.totalBytes) { unsafe = true; return false; }
+          return true;
+        },
+      });
+    } catch { parseError = true; files = null; }
+    if (!unsafe && files) {
+      for (const name of Object.keys(files)) {
+        if (!zipEntryNameSafe(name)) { unsafe = true; break; }
+      }
+    }
+    if (unsafe || parseError || !files) {
+      record(source, unsafe ? 'unsafe-zip-entry' : 'zip-invalid');
+      ledger.sources[source] = { kind: 'zip', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+      saveLedger(); saveQuarantine();
+      report.sources.push({ source, kind: 'zip', status: 'quarantined', imported: 0, skipped: 0 });
+      return;
+    }
+    const readEntry = (name) => (files[name] ? Buffer.from(files[name]).toString('utf8').replace(/^\uFEFF/, '') : null);
+    let manifest = null;
+    const manifestText = readEntry('manifest.json');
+    if (manifestText) {
+      try { manifest = JSON.parse(manifestText); } catch { manifest = null; }
+    }
+    const manifestScope = manifest && typeof manifest === 'object'
+      ? (manifest.scope && typeof manifest.scope === 'object' ? manifest.scope : manifest)
+      : null;
+    const manifestEmail = manifestScope && typeof manifestScope.email === 'string' ? manifestScope.email.trim() : null;
+    const manifestWorkspace = manifestScope ? (manifestScope.workspaceId ?? manifestScope.workspace_id ?? null) : null;
+    let workspaceId = null;
+    if (manifestEmail && typeof manifestWorkspace === 'string' && manifestWorkspace) {
+      if (manifestEmail.toLowerCase() !== email.toLowerCase() || !SAFE.test(manifestWorkspace)) {
+        record(source, 'identity-mismatch');
+        ledger.sources[source] = { kind: 'zip', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+        saveLedger(); saveQuarantine();
+        report.sources.push({ source, kind: 'zip', status: 'quarantined', imported: 0, skipped: 0 });
+        return;
+      }
+      workspaceId = manifestWorkspace;
+    } else {
+      const mapping = mappings.find(item => item.file === path.basename(zipFile));
+      if (!mapping) {
+        record(source, 'unknown-identity');
+        ledger.sources[source] = { kind: 'zip', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+        saveLedger(); saveQuarantine();
+        report.sources.push({ source, kind: 'zip', status: 'quarantined', imported: 0, skipped: 0 });
+        return;
+      }
+      if (mapping.email.toLowerCase() !== email.toLowerCase() || !SAFE.test(mapping.workspaceId)) {
+        record(source, 'identity-mismatch');
+        ledger.sources[source] = { kind: 'zip', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+        saveLedger(); saveQuarantine();
+        report.sources.push({ source, kind: 'zip', status: 'quarantined', imported: 0, skipped: 0 });
+        return;
+      }
+      workspaceId = mapping.workspaceId;
+    }
+    const conversationsText = readEntry('conversations.json');
+    let conversations = null;
+    if (conversationsText) {
+      try { conversations = JSON.parse(conversationsText); } catch { conversations = null; }
+    }
+    if (!Array.isArray(conversations)) {
+      record(source, 'zip-invalid');
+      ledger.sources[source] = { kind: 'zip', fingerprint, status: 'quarantined', imported: 0, skipped: 0, at: new Date().toISOString() };
+      saveLedger(); saveQuarantine();
+      report.sources.push({ source, kind: 'zip', status: 'quarantined', imported: 0, skipped: 0 });
+      return;
+    }
+    const scope = this.openScope({ email, workspaceId, name: null });
+    const zipFiles = new Map();
+    for (const name of Object.keys(files)) {
+      if (name.endsWith('/') || !name.startsWith('files/')) continue;
+      const rest = name.slice('files/'.length);
+      if (rest.includes('/')) continue;
+      const dot = rest.indexOf('.');
+      const fileId = dot > 0 ? rest.slice(0, dot) : rest;
+      if (!SAFE.test(fileId) || zipFiles.has(fileId)) continue;
+      zipFiles.set(fileId, { name, data: Buffer.from(files[name]) });
+    }
+    const records = [];
+    let sourceQuarantined = false;
+    for (const [offset, conversation] of conversations.entries()) {
+      const id = conversation?.conversation_id ?? conversation?.id;
+      if (!conversation || typeof conversation !== 'object' || typeof id !== 'string' || !SAFE.test(id) || !conversation.mapping || typeof conversation.mapping !== 'object') {
+        record(`${source}#${typeof id === 'string' && SAFE.test(id) ? id : `entry-${offset}`}`, 'raw-invalid');
+        sourceQuarantined = true;
+        continue;
+      }
+      records.push({ id, raw: conversation, buffer: Buffer.from(JSON.stringify(conversation)) });
+    }
+    const referenced = new Set();
+    for (const item of records) {
+      for (const ref of extractFileReferences(item.raw)) {
+        if (ref && typeof ref.fileId === 'string') referenced.add(ref.fileId);
+      }
+    }
+    const repositoryFiles = this.readFiles(scope);
+    const committed = new Set();
+    const valid = new Set();
+    const unverified = new Set();
+    let attachmentImported = 0;
+    let attachmentMissing = 0;
+    for (const fileId of referenced) {
+      if (!SAFE.test(fileId)) { attachmentMissing += 1; continue; }
+      const entry = zipFiles.get(fileId);
+      if (!entry) { attachmentMissing += 1; continue; }
+      const digest = sha256(entry.data);
+      const existing = repositoryFiles[fileId];
+      if (existing && existing.state === 'valid' && existing.sha256 === digest && existing.bytes === entry.data.length) {
+        valid.add(fileId);
+        continue;
+      }
+      if (committed.has(fileId)) { unverified.add(fileId); continue; }
+      try {
+        this.commitFile({
+          email,
+          workspaceId,
+          id: fileId,
+          buffer: entry.data,
+          meta: { fileName: path.basename(entry.name), contentType: 'application/octet-stream', bytes: entry.data.length, sha256: digest },
+          verified: false,
+        });
+        committed.add(fileId);
+        unverified.add(fileId);
+        attachmentImported += 1;
+      } catch { attachmentMissing += 1; }
+    }
+    let sourceImported = 0;
+    let sourceSkipped = 0;
+    for (const item of records) {
+      const listing = {
+        updateTime: item.raw.update_time ?? null,
+        title: item.raw.title ?? null,
+        archived: item.raw.is_archived === true,
+        projectId: item.raw._projectId ?? item.raw.gizmo_id ?? null,
+        projectName: item.raw.projectName ?? null,
+      };
+      const outcome = this.importConversationIfNewer({
+        scope,
+        id: item.id,
+        buffer: item.buffer,
+        raw: item.raw,
+        listing,
+        freshness: { trusted: false, reason: 'legacy-zip' },
+        importedFrom: { kind: 'zip', source, at: new Date().toISOString() },
+        fetchedAt: undefined,
+      });
+      if (outcome.status === 'imported') { report.imported += 1; sourceImported += 1; }
+      else { report.skipped += 1; sourceSkipped += 1; }
+    }
+    let afterHash = null;
+    try { afterHash = sha256(fs.readFileSync(zipFile)); } catch { afterHash = null; }
+    let status = 'complete';
+    if (afterHash === null) { record(source, 'source-unreadable'); status = 'partial'; }
+    else if (afterHash !== fingerprint) { record(source, 'source-changed'); status = 'quarantined'; }
+    else if (sourceQuarantined || attachmentMissing > 0) status = 'partial';
+    ledger.sources[source] = { kind: 'zip', fingerprint, status, imported: sourceImported, skipped: sourceSkipped, at: new Date().toISOString() };
+    saveLedger();
+    saveQuarantine();
+    report.sources.push({
+      source,
+      kind: 'zip',
+      status,
+      imported: sourceImported,
+      skipped: sourceSkipped,
+      attachments: { imported: attachmentImported, missing: attachmentMissing, unverified: unverified.size },
+    });
+  }
+
+  // Synchronous, idempotent migration of legacy runs/ and import ZIPs. Source
+  // directories are read-only: fingerprints are compared before and after and
+  // a changed source is quarantined instead of being claimed as complete.
+  importLegacy({ email, zipMappings = [] } = {}) {
+    if (typeof email !== 'string' || !email.trim()) throw new Error('Missing account identity');
+    const boundEmail = email.trim();
+    this.ensure();
+    const accountFile = resolveWithin(this.accountDir(boundEmail), 'account.json');
+    if (fs.existsSync(accountFile)) {
+      const account = readJson(accountFile);
+      if (String(account.email ?? '').trim().toLowerCase() !== boundEmail.toLowerCase()) throw new Error('Repository account identity mismatch');
+    }
+    const importsDir = resolveWithin(this.dir, 'imports');
+    fs.mkdirSync(importsDir, { recursive: true });
+    const ledgerFile = resolveWithin(importsDir, 'ledger.json');
+    const quarantineFile = resolveWithin(importsDir, 'quarantine.json');
+    const ledger = this.readImportLedger(ledgerFile);
+    const quarantineEntries = this.readImportQuarantine(quarantineFile);
+    const quarantineKeys = new Set(quarantineEntries.map(item => `${item.source}\0${item.reason}`));
+    const report = { imported: 0, skipped: 0, quarantine: [], sources: [] };
+    const mappings = [];
+    for (const entry of Array.isArray(zipMappings) ? zipMappings : []) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.file !== 'string' || typeof entry.email !== 'string' || typeof entry.workspaceId !== 'string') continue;
+      mappings.push({ file: path.basename(entry.file), email: entry.email.trim(), workspaceId: entry.workspaceId });
+    }
+    const record = (source, reason) => {
+      const key = `${source}\0${reason}`;
+      if (!quarantineKeys.has(key)) {
+        quarantineKeys.add(key);
+        quarantineEntries.push({ source, reason, at: new Date().toISOString() });
+      }
+      report.quarantine.push({ source, reason });
+    };
+    const saveLedger = () => atomicWriteJson(ledgerFile, ledger);
+    const saveQuarantine = () => atomicWriteJson(quarantineFile, quarantineEntries);
+    const runsDir = resolveWithin(this.root, 'runs');
+    for (const entry of safeReaddir(runsDir)) {
+      if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+      const runDir = resolveWithin(runsDir, entry.name);
+      this.importRunSource({ source: `runs/${entry.name}`, runDir, email: boundEmail, report, ledger, record, saveLedger, saveQuarantine });
+    }
+    for (const entry of safeReaddir(importsDir)) {
+      if (!entry.isFile() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+      if (!entry.name.toLowerCase().endsWith('.zip')) continue;
+      const zipFile = resolveWithin(importsDir, entry.name);
+      this.importZipSource({ source: `repository/imports/${entry.name}`, zipFile, email: boundEmail, mappings, report, ledger, record, saveLedger, saveQuarantine });
+    }
+    // Persist the quarantine list even when every source was skipped.
+    atomicWriteJson(quarantineFile, quarantineEntries);
+    atomicWriteJson(ledgerFile, ledger);
+    return report;
   }
 
   writeReport(runId, report) {
