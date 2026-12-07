@@ -8,7 +8,7 @@
 
 **Blocked by:** 04-incremental-conversations.md, 05-attachment-repair.md, 06-incremental-markdown.md, 07-memory-instructions.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q5,Q14,Q15,Q24; T06,T08,T09,T11,T13,T21
 
