@@ -8,7 +8,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q1,Q2,Q9,Q10,Q16; T01,T05
 
