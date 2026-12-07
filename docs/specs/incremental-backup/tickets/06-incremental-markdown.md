@@ -8,7 +8,7 @@
 
 **Blocked by:** 05-attachment-repair.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q9,Q18; T07,T14
 
