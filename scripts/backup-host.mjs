@@ -272,6 +272,11 @@ export class BackupHost {
         this.releaseLock();
       }
     }
+    if (m.op === 'progress' && this.repoRun) {
+      // Structural progress only: no titles, chat text, tokens or URLs.
+      this.status('running', { runId: this.repoRun.runId, phase: m.phase, current: m.current ?? null, total: m.total ?? null });
+      return { ok: true };
+    }
     if (m.op === 'inventory') {
       const c = json(this.configFile);
       if (!c.expectedEmail || typeof m.email !== 'string' || c.expectedEmail.trim().toLowerCase() !== m.email.trim().toLowerCase()) throw new Error('Wrong account or account not bound');

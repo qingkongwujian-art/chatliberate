@@ -354,7 +354,8 @@ export async function fetchProjectConversationPage(
   const data = await response.json();
 
   if (!Array.isArray(data.items) || data.items.some((item: ConversationSummary) => !item.id)) throw new Error('Unexpected project conversations response');
-  const nextCursor = data.next_cursor ?? data.cursor ?? null;
+  let nextCursor = data.next_cursor ?? data.cursor ?? null;
+  if (data.has_more === false) nextCursor = null;
   if (data.has_more && !nextCursor) throw new Error('Project conversations have more entries without a cursor');
   return {
     // Keep every listing field (archive/project annotations included) and stamp

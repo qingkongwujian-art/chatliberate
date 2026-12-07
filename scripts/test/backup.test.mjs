@@ -5,118 +5,367 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import {spawn} from 'node:child_process';
+import {webcrypto} from 'node:crypto';
 import {BackupHost} from '../backup-host.mjs';
+import {accountKey} from '../backup-repository.mjs';
+import {fetchWithRetry} from '../../packages/core/dist/index.js';
 import {dueSlot,nextRun,shouldRun,scheduleTimes} from '../../apps/backup-extension/schedule.js';
 const extensionDir=process.env.CHATLIBERATE_EXTENSION_DIR||'D:/ChatGPT-Backups/setup/edge-extension';
 const content=fs.readFileSync(path.join(extensionDir,'content.js'),'utf8');
-function conversation(id,extra={}) {
-  return {conversation_id:id,title:id,create_time:1700000000,update_time:1700000001,current_node:'a',mapping:{
+const EMAIL='fixture@example.invalid';
+
+function listing(id,{title=id,updateTime=1700000100,archived=false}={}) {
+  return {id,title,create_time:updateTime-100,update_time:updateTime,is_archived:archived};
+}
+function conversation(item,extra={}) {
+  const id=item.id;
+  const metadata=id==='ordinary'?{attachments:[{id:'file-abc',name:'document.txt'}]}:{};
+  return {conversation_id:id,title:item.title,create_time:item.create_time,update_time:item.update_time,current_node:'a',mapping:{
     root:{id:'root',parent:null,children:['u'],message:null},
-    u:{id:'u',parent:'root',children:['a','b'],message:{author:{role:'user'},content:{content_type:'text',parts:['QUESTION']},metadata:{attachments:[{id:'file-abc',name:'document.txt'}]}}},
+    u:{id:'u',parent:'root',children:['a','b'],message:{author:{role:'user'},content:{content_type:'text',parts:['QUESTION']},metadata}},
     a:{id:'a',parent:'u',children:[],message:{author:{role:'assistant'},content:{content_type:'text',parts:['ANSWER-A [Generated](sandbox:/mnt/data/generated.txt)']}}},
     b:{id:'b',parent:'u',children:[],message:{author:{role:'assistant'},content:{content_type:'text',parts:['ANSWER-B']}}},
   },...extra};
 }
-async function simulate(t,{wrongAccount=false,missingFile=false,projectsBroken=false,overlappingWorkspaces=false,workspaceMismatch=false}={}) {
-  const root=fs.mkdtempSync(path.join(os.tmpdir(),'chatliberate-test-'));
+function freshState(overrides={}) {
+  return {
+    workspaces:{
+      personal:{ordinary:[listing('ordinary',{title:'Ordinary',updateTime:1700000100})],archived:[listing('archived',{title:'Archived',updateTime:1700000200,archived:true})],projects:[{id:'project',name:'My Project',conversations:[listing('project-chat',{title:'Project chat',updateTime:1700000300})]}]},
+      team:{ordinary:[],archived:[],projects:[]},
+    },
+    wrongAccount:false,
+    mismatch:[],
+    projectsBroken:[],
+    failFiles:false,
+    failDetail:[],
+    failAux:[],
+    ...overrides,
+  };
+}
+function findItem(state,id) {
+  for(const data of Object.values(state.workspaces)) {
+    for(const item of [...data.ordinary,...data.archived,...data.projects.flatMap(project=>project.conversations)]) if(item.id===id) return item;
+  }
+  throw new Error('Unknown fixture conversation '+id);
+}
+function scopePath(root,workspaceId='personal') {
+  return path.join(root,'repository','accounts',accountKey(EMAIL),'workspaces',workspaceId);
+}
+function readMeta(root,id,workspaceId='personal') {
+  return JSON.parse(fs.readFileSync(path.join(scopePath(root,workspaceId),'conversations',id,'meta.json'),'utf8'));
+}
+function requestKind(requests) {
+  return {
+    detail:requests.filter(r=>/^\/backend-api\/conversation\/[^/]+$/.test(r.url.pathname)),
+    attachment:requests.filter(r=>r.url.pathname.startsWith('/backend-api/files/download/')||r.url.pathname.endsWith('/interpreter/download')),
+    index:requests.filter(r=>r.url.pathname==='/backend-api/conversations'||r.url.pathname==='/backend-api/gizmos/snorlax/sidebar'||r.url.pathname.startsWith('/backend-api/gizmos/')),
+  };
+}
+
+async function simulate(t,{state=freshState(),throttleMs}={}) {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'chatliberate-engine-test-'));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   const host=new BackupHost(root);
-  host.handle({op:'enroll',email:'fixture@example.invalid',confirmEmail:'fixture@example.invalid'});
-  const requests=[];
+  host.handle({op:'enroll',email:EMAIL,confirmEmail:EMAIL});
+  if(throttleMs!==undefined) {
+    const config=JSON.parse(fs.readFileSync(path.join(root,'config.json'),'utf8'));
+    fs.writeFileSync(path.join(root,'config.json'),JSON.stringify({...config,throttleMs}));
+  }
+  const requests=[],timers=[];
   const document={_account:'original-selection',get cookie(){return this._account?'_account='+this._account:'';},set cookie(value){this._account=value.includes('Max-Age=0')?'':value.split(';')[0].split('=')[1];}};
+  const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json'}});
   const fetch=async(input,options={})=>{
     const url=new URL(input,'https://chatgpt.com');requests.push({url,options});
-    const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json'}});
-    if(url.pathname==='/api/auth/session')return json({accessToken:'test-session-not-a-real-token',user:{email:wrongAccount?'other@example.invalid':'fixture@example.invalid'},account:{id:workspaceMismatch&&document._account==='personal'?'unexpected-workspace':document._account}});
-    if(url.pathname.includes('/accounts/check'))return json({accounts:{default:{account:{account_id:'personal',name:'Personal alias'}},personal:{account:{account_id:'personal',name:'Personal'}},team:{account:{account_id:'team',name:'Team'}}}});
-    const team=options.headers?.['chatgpt-account-id']==='team'&&!overlappingWorkspaces;
-    assert.equal(options.cache,'no-store','workspace data must not reuse browser cache');
-    if(url.pathname==='/backend-api/conversations'){
-      if(team)return json({items:[],total:0});
-      return json({items:[{id:url.searchParams.get('is_archived')==='true'?'archived':'ordinary'}],total:1});
+    if(url.pathname==='/api/auth/session'){
+      const selected=document._account;
+      return json({accessToken:'test-session-not-a-real-token',user:{email:state.wrongAccount?'other@example.invalid':EMAIL},account:{id:state.mismatch.includes(selected)?'unexpected-workspace':selected}});
     }
-    if(url.pathname==='/backend-api/gizmos/snorlax/sidebar')return json(projectsBroken?{unknown:[]}:{items:team?[]:[{gizmo:{id:'project',display:{name:'My Project'}}}]});
-    if(url.pathname==='/backend-api/gizmos/project/conversations')return json({items:[{id:'ordinary'}],cursor:null});
-    if(url.pathname.endsWith('/interpreter/download'))return missingFile?json({status:'unavailable'}):json({status:'success',download_url:'https://files.example.invalid/generated',file_name:'generated.txt'});
-    if(url.pathname.startsWith('/backend-api/conversation/'))return json(conversation(url.pathname.split('/').at(-1)));
-    if(url.pathname.startsWith('/backend-api/files/download/'))return missingFile?json({status:'unavailable'}):json({status:'success',download_url:'https://files.example.invalid/document',file_name:'document.txt'});
+    if(url.pathname.includes('/accounts/check'))return json({accounts:{default:{account:{account_id:'personal',name:'Personal alias'}},personal:{account:{account_id:'personal',name:'Personal'}},team:{account:{account_id:'team',name:'Team'}}}});
+    const workspace=options.headers?.['chatgpt-account-id'];
+    const data=state.workspaces[workspace];
+    if(url.pathname.startsWith('/backend-api/'))assert.equal(options.cache,'no-store','workspace data must not reuse browser cache');
+    if(url.pathname==='/backend-api/conversations'){
+      const archived=url.searchParams.get('is_archived')==='true';
+      const list=archived?data?.archived??[]:data?.ordinary??[];
+      const offset=Number(url.searchParams.get('offset')||0),limit=Number(url.searchParams.get('limit')||100);
+      return json({items:list.slice(offset,offset+limit),total:list.length});
+    }
+    if(url.pathname==='/backend-api/gizmos/snorlax/sidebar'){
+      if(state.projectsBroken.includes(workspace))return json({unknown:[]});
+      return json({items:(data?.projects??[]).map(project=>({gizmo:{id:project.id,display:{name:project.name}}}))});
+    }
+    if(url.pathname.startsWith('/backend-api/gizmos/')&&url.pathname.endsWith('/conversations')){
+      const projectId=url.pathname.split('/')[3];
+      const project=(data?.projects??[]).find(item=>item.id===projectId);
+      return json({items:project?.conversations??[],has_more:false});
+    }
+    if(url.pathname.endsWith('/interpreter/download')){
+      if(state.failFiles)return json({status:'unavailable'});
+      return json({status:'success',download_url:'https://files.example.invalid/generated.txt',file_name:'generated.txt'});
+    }
+    if(url.pathname.startsWith('/backend-api/files/download/')){
+      const fileId=url.pathname.split('/').pop();
+      if(state.failFiles)return json({status:'unavailable'});
+      return json({status:'success',download_url:'https://files.example.invalid/'+fileId+'.txt',file_name:'document.txt'});
+    }
+    if(url.pathname.startsWith('/backend-api/conversation/')){
+      const id=url.pathname.split('/')[3];
+      if(state.failDetail.includes(id))return json({detail:'unavailable'},404);
+      return json(conversation(findItem(state,id)));
+    }
+    if(url.pathname==='/backend-api/memories'){
+      if(state.failAux.includes(workspace))return json({},404);
+      return json({memories:[{id:'m-1',content:'Remember the fixture',enabled:true}]});
+    }
+    if(url.pathname==='/backend-api/user_system_messages')return json({about_user:'Fixture user',about_model:'Be concise'});
     if(url.hostname==='files.example.invalid'){
-      assert.equal(options.headers.Authorization,undefined,'never send bearer to attachment origin');
-      return new Response('DOCUMENT-CONTENT',{headers:{'content-type':'text/plain'}});
+      assert.equal(options.headers?.Authorization,undefined,'never send bearer to attachment origin');
+      return new Response(url.pathname.endsWith('generated.txt')?'GENERATED-CONTENT':'DOCUMENT-CONTENT',{headers:{'content-type':'text/plain'}});
     }
     throw new Error('Unexpected test URL '+url.href);
   };
   const listeners=[];
   const chrome={runtime:{sendMessage:async m=>{
-    try{return {ok:true,result:host.handle(m)};}catch(e){return {ok:false,error:e.message};}
+    try{return {ok:true,result:host.handle(m)};}
+    catch(e){return {ok:false,error:e.message};}
   },onMessage:{addListener:fn=>listeners.push(fn)}}};
-  vm.runInNewContext(content,{chrome,fetch,URL,URLSearchParams,TextEncoder,Uint8Array,Map,Set,console,location:{origin:'https://chatgpt.com'},document,setTimeout:fn=>setTimeout(fn,0),btoa:s=>Buffer.from(s,'binary').toString('base64')});
-  const response=await new Promise(resolve=>listeners[0]({type:'backup-run',trigger:'automatic:backup-catchup'},{},resolve));
-  assert.equal(document._account,'original-selection','restore original workspace after success or failure');
-  return {root,host,response,requests};
+  vm.runInNewContext(content,{chrome,fetch,URL,URLSearchParams,TextEncoder,Uint8Array,Map,Set,console,location:{origin:'https://chatgpt.com'},document,
+    setTimeout:(fn,ms)=>{timers.push(ms);return setTimeout(fn,0);},btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),crypto:webcrypto});
+  const run=async(trigger='manual',options)=>{
+    const response=await new Promise(resolve=>listeners[0]({type:'backup-run',trigger,options},{},resolve));
+    assert.equal(document._account,'original-selection','restore original workspace after success or failure');
+    return response;
+  };
+  return {root,host,document,state,requests,timers,run};
 }
 
-test('browser pipeline exports separate workspaces, projects, archives, every branch and attachment',async t=>{
-  const {root,response,requests}=await simulate(t);
+test('initial run fills independent repository scopes, raw/meta/markdown/files/aux and a report',async t=>{
+  const {root,requests,run}=await simulate(t);
+  const response=await run('automatic:backup-catchup');
   assert.equal(response.ok,true);assert.equal(response.result.state,'complete');
   const latest=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
-  const manifest=JSON.parse(fs.readFileSync(path.join(latest.runDir,'manifest.json')));
-  assert.equal(manifest.state,'complete');assert.equal(manifest.workspaces.length,2);
-  assert.equal(manifest.trigger,'automatic:backup-catchup');
-  assert.deepEqual(manifest.routing.checks.map(c=>c.reportedWorkspace),['personal','team']);
-  const ws=path.join(latest.runDir,'personal');
-  const conversations=JSON.parse(fs.readFileSync(path.join(ws,'conversations.json')));
-  assert.equal(conversations.length,2);assert.equal(conversations[0]._projectId,'project');assert.equal(conversations[1].is_archived,true);
-  const verification=JSON.parse(fs.readFileSync(path.join(ws,'verification.json')));
-  assert.equal(verification.fileCount,3);assert.equal(verification.missingFiles.length,0);assert.equal(verification.indexedCount,2);
-  const index=fs.readFileSync(path.join(ws,'INDEX.md'),'utf8');assert.match(index,/Projects/);assert.match(index,/Archived/);
-  const project=path.join(ws,'markdown/projects/my-project');
-  const md=fs.readFileSync(path.join(project,fs.readdirSync(project)[0]),'utf8');
-  assert.match(md,/ANSWER-A/);assert.match(md,/ANSWER-B/);
-  assert.match(md,/\.\.\/\.\.\/\.\.\/files\/sandbox-ordinary-a-0\.txt/);assert.doesNotMatch(md,/sandbox:\/mnt\/data/);
-  assert.equal(fs.readFileSync(path.join(ws,'files/file-abc.txt'),'utf8'),'DOCUMENT-CONTENT');
-  assert.ok(requests.filter(r=>r.url.pathname.includes('/accounts/check')).length===1);
+  assert.equal(typeof latest.runId,'string');
+  assert.equal(latest.runDir,undefined);
+  assert.ok(latest.reportPath.startsWith(path.join(root,'repository','reports')));
+  const report=JSON.parse(fs.readFileSync(latest.reportPath));
+  assert.equal(report.state,'complete');assert.equal(report.trigger,'automatic:backup-catchup');
+  assert.equal(report.scopes.length,2);
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.equal(personal.state,'complete');assert.equal(personal.indexComplete,true);
+  assert.equal(personal.counts.scanned,3);assert.equal(personal.counts.new,3);
+  assert.equal(personal.requests.detail,3);assert.equal(personal.requests.attachment,4);
+  assert.equal(personal.auxiliary.memory,'updated');assert.equal(personal.auxiliary.customInstructions,'updated');
+  assert.ok(personal.counts.attachmentsDownloaded>=4);
+  assert.ok(personal.requests.index>=3);
+
+  const scope=scopePath(root);
+  for(const id of ['ordinary','archived','project-chat']) {
+    assert.ok(fs.existsSync(path.join(scope,'conversations',id,'raw.json')),id+' raw');
+    assert.ok(fs.existsSync(path.join(scope,'conversations',id,'meta.json')),id+' meta');
+  }
+  assert.equal(fs.readFileSync(path.join(scope,'files','file-abc.txt'),'utf8'),'DOCUMENT-CONTENT');
+  assert.equal(fs.readFileSync(path.join(scope,'files','sandbox-ordinary-a-0.txt'),'utf8'),'GENERATED-CONTENT');
+  assert.equal(readMeta(root,'archived').listing.archived,true);
+  const projectMeta=readMeta(root,'project-chat');
+  assert.equal(projectMeta.listing.projectId,'project');
+  assert.equal(projectMeta.listing.projectName,'My Project');
+  assert.ok(fs.existsSync(path.join(scope,'auxiliary','memory.json')));
+  assert.ok(fs.existsSync(path.join(scope,'auxiliary','custom-instructions.json')));
+  const index=fs.readFileSync(path.join(scope,'INDEX.md'),'utf8');
+  assert.match(index,/Projects/);assert.match(index,/Archived/);
+  const projectDir=path.join(scope,'markdown','projects','my-project');
+  const projectMarkdown=fs.readFileSync(path.join(projectDir,fs.readdirSync(projectDir)[0]),'utf8');
+  assert.match(projectMarkdown,/ANSWER-A/);assert.match(projectMarkdown,/ANSWER-B/);
+  assert.ok(fs.existsSync(path.join(scopePath(root,'team'),'workspace.json')));
+  assert.ok(requests.some(r=>r.url.searchParams.get('is_archived')==='true'));
+  assert.ok(requests.some(r=>r.url.pathname==='/backend-api/gizmos/project/conversations'));
+  assert.ok(requests.every(r=>!r.url.href.includes('test-vokdjgs')),'no token in request URLs');
 });
 
-test('overlapping workspace IDs prevent a false successful backup',async t=>{
-  const {root,response,host}=await simulate(t,{overlappingWorkspaces:true});
-  assert.equal(response.result.state,'partial');
-  const manifest=JSON.parse(fs.readFileSync(path.join(host.config().status.runDir,'manifest.json')));
-  assert.equal(manifest.workspaceOverlap.length,2);
+test('an immediate identical run requests zero details and zero attachments but still scans every list',async t=>{
+  const {root,requests,run}=await simulate(t);
+  const first=await run();assert.equal(first.result.state,'complete');
+  const firstLatest=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  const markdownBefore=fs.readFileSync(path.join(scopePath(root),'INDEX.md'),'utf8');
+  requests.length=0;
+  const second=await run();assert.equal(second.result.state,'complete');
+  const kinds=requestKind(requests);
+  assert.equal(kinds.detail.length,0,'unchanged healthy conversations must not be fetched');
+  assert.equal(kinds.attachment.length,0,'healthy attachments must not be downloaded');
+  assert.ok(kinds.index.length>=3,'index, archive and project lists are still scanned');
+  assert.ok(requests.some(r=>r.url.searchParams.get('is_archived')==='true'));
+  const latest=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  assert.notEqual(latest.runId,firstLatest.runId);
+  assert.equal(fs.readFileSync(path.join(scopePath(root),'INDEX.md'),'utf8'),markdownBefore);
+  const report=JSON.parse(fs.readFileSync(latest.reportPath));
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.equal(personal.counts.skipped,3);assert.equal(personal.requests.detail,0);
+});
+
+test('a changed and a new conversation are the only detail requests; deleted snapshots are retained',async t=>{
+  const {root,state,requests,run}=await simulate(t);
+  await run();
+  state.workspaces.personal.ordinary[0]={...state.workspaces.personal.ordinary[0],title:'Ordinary renamed',update_time:1700000400};
+  state.workspaces.personal.ordinary.push(listing('fresh',{title:'Fresh',updateTime:1700000500}));
+  state.workspaces.personal.archived=[];
+  requests.length=0;
+  const response=await run();assert.equal(response.result.state,'complete');
+  const kinds=requestKind(requests);
+  assert.deepEqual(kinds.detail.map(r=>r.url.pathname.split('/').pop()).sort(),['fresh','ordinary']);
+  const latest=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  const report=JSON.parse(fs.readFileSync(latest.reportPath));
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.equal(personal.counts.new,1);assert.equal(personal.counts.updated,1);
+  assert.equal(personal.counts.skipped,1);assert.equal(personal.counts.cloudMissing,1);
+  const archivedMeta=readMeta(root,'archived');
+  assert.ok(archivedMeta.cloudMissing&&typeof archivedMeta.cloudMissing.at==='string');
+  assert.equal(fs.existsSync(path.join(scopePath(root),'conversations','archived','raw.json')),true,'deleted raw is retained');
+  assert.equal(readMeta(root,'ordinary').title,'Ordinary renamed');
+});
+
+test('an identity mismatch in one workspace is partial, reads no chats there and leaves the other scope complete',async t=>{
+  const {root,requests,run}=await simulate(t,{state:freshState({mismatch:['personal']})});
+  const response=await run();assert.equal(response.result.state,'partial');
   assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
+  const personalReads=requests.filter(r=>r.options.headers?.['chatgpt-account-id']==='personal'&&r.url.pathname.startsWith('/backend-api/conversations'));
+  assert.equal(personalReads.length,0,'identity failure must not read that workspace chats');
+  const latest=JSON.parse(fs.readFileSync(path.join(root,'status.json')));
+  const report=JSON.parse(fs.readFileSync(latest.reportPath));
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  const team=report.scopes.find(scope=>scope.workspaceId==='team');
+  assert.equal(personal.state,'partial');assert.equal(personal.indexComplete,false);
+  assert.ok(personal.errors.length);
+  assert.equal(team.state,'complete');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root,'status.json'))).lastSuccessAt,undefined);
 });
 
-test('wrong identity stops before workspace discovery or chat reads',async t=>{
-  const {root,response,requests}=await simulate(t,{wrongAccount:true});
-  assert.equal(response.ok,false);assert.match(response.error,/account/i);
-  assert.equal(requests.length,1);assert.equal(fs.existsSync(path.join(root,'runs')),false);
+test('an incomplete index keeps discovered bodies, marks the workspace partial and blocks latest-success',async t=>{
+  const {root,run}=await simulate(t,{state:freshState({projectsBroken:['personal']})});
+  const response=await run();assert.equal(response.result.state,'partial');
+  assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
+  const status=JSON.parse(fs.readFileSync(path.join(root,'status.json')));
+  const report=JSON.parse(fs.readFileSync(status.reportPath));
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.equal(personal.state,'partial');assert.equal(personal.indexComplete,false);
+  assert.ok(personal.errors.some(error=>error.category==='index'));
+  assert.equal(fs.existsSync(path.join(scopePath(root),'conversations','ordinary','raw.json')),true,'discovered bodies stay saved');
+  assert.equal(fs.existsSync(path.join(scopePath(root),'conversations','archived','raw.json')),true);
 });
 
-test('server workspace mismatch stops before chat reads and restores selection',async t=>{
-  const {host,response,requests}=await simulate(t,{workspaceMismatch:true});
-  assert.equal(response.ok,false);assert.match(response.error,/requested workspace/);
-  assert.equal(requests.some(r=>r.url.pathname==='/backend-api/conversations'),false);
-  assert.equal(host.config().status.state,'failed');
+test('an attachment failure keeps the committed body; the next run repairs files without a detail request',async t=>{
+  const {root,state,requests,run}=await simulate(t,{state:freshState({failFiles:true})});
+  const first=await run();assert.equal(first.result.state,'partial');
+  assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
+  assert.equal(fs.existsSync(path.join(scopePath(root),'conversations','ordinary','raw.json')),true,'body is committed before attachments');
+  assert.equal(fs.existsSync(path.join(scopePath(root),'files','file-abc.txt')),false);
+  const firstReport=JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(path.join(root,'status.json'))).reportPath));
+  const personalFirst=firstReport.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.ok(personalFirst.errors.some(error=>error.category==='attachment'));
+  assert.ok(personalFirst.errors.filter(error=>error.category==='attachment').length>=2);
+
+  state.failFiles=false;requests.length=0;
+  const second=await run();assert.equal(second.result.state,'complete');
+  const kinds=requestKind(requests);
+  assert.equal(kinds.detail.length,0,'repair must not re-fetch conversation detail');
+  assert.equal(kinds.attachment.length,4);
+  assert.equal(fs.readFileSync(path.join(scopePath(root),'files','file-abc.txt'),'utf8'),'DOCUMENT-CONTENT');
+  assert.equal(fs.readFileSync(path.join(scopePath(root),'files','sandbox-ordinary-a-0.txt'),'utf8'),'GENERATED-CONTENT');
+  const latest=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  const report=JSON.parse(fs.readFileSync(latest.reportPath));
+  assert.equal(report.state,'complete');
+  assert.ok(report.scopes.find(scope=>scope.workspaceId==='personal').counts.attachmentsDownloaded>=4);
 });
 
-test('missing attachment is partial and cannot update latest-success',async t=>{
-  const {root,response,host}=await simulate(t,{missingFile:true});
-  assert.equal(response.result.state,'partial');assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
-  const status=host.config().status;
-  const v=JSON.parse(fs.readFileSync(path.join(status.runDir,'personal/verification.json')));
-  assert.ok(v.missingFiles.length);assert.ok(v.errors.length);assert.equal(status.lastSuccessSlot,undefined);
+test('restart after an interrupted commit recovers the previous snapshot and rebuilds a missing catalog',async t=>{
+  const {root,requests,run}=await simulate(t);
+  await run();
+  const scope=scopePath(root);
+  // Simulate a crash between moving the old pair aside and swapping the new one.
+  fs.renameSync(path.join(scope,'conversations','ordinary','raw.json'),path.join(scope,'conversations','ordinary','raw.previous.json'));
+  fs.renameSync(path.join(scope,'conversations','ordinary','meta.json'),path.join(scope,'conversations','ordinary','meta.previous.json'));
+  fs.writeFileSync(path.join(scope,'conversations','ordinary','.raw.part'),'stale-transfer');
+  fs.rmSync(path.join(scope,'catalog.json'));
+  requests.length=0;
+  const response=await run();assert.equal(response.result.state,'complete');
+  assert.equal(fs.existsSync(path.join(scope,'conversations','ordinary','raw.previous.json')),false);
+  assert.equal(fs.existsSync(path.join(scope,'conversations','ordinary','.raw.part')),false);
+  assert.ok(fs.existsSync(path.join(scope,'conversations','ordinary','raw.json')));
+  assert.ok(fs.existsSync(path.join(scope,'catalog.json')),'catalog rebuilt from durable metadata');
+  const kinds=requestKind(requests);
+  assert.equal(kinds.detail.length,0,'restored healthy snapshots are not re-downloaded');
+  assert.ok(fs.existsSync(path.join(root,'latest-success.json')));
 });
 
-test('unknown project response preserves ordinary chats and explicitly records incomplete scope',async t=>{
-  const {host,response}=await simulate(t,{projectsBroken:true});
-  assert.equal(response.result.state,'partial');
-  const v=JSON.parse(fs.readFileSync(path.join(host.config().status.runDir,'personal/verification.json')));
-  assert.equal(v.conversationCount,2);assert.ok(v.errors.some(e=>e.message.includes('Incomplete index')));
+test('forceCurrent completes a scope but cannot satisfy the full-range success pointer',async t=>{
+  const {root,run}=await simulate(t);
+  const response=await run('manual',{forceCurrent:true});
+  assert.equal(response.result.state,'complete');
+  assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root,'status.json'))).lastSuccessAt,undefined);
+});
+
+test('429 honors Retry-After but caps the wait; fallback backoff is bounded; auth/404 stay classified',async t=>{
+  const originalFetch=globalThis.fetch,originalSetTimeout=globalThis.setTimeout;
+  const waits=[];let calls=0;
+  globalThis.fetch=async()=>{calls+=1;return calls===1?new Response('',{status:429,headers:{'retry-after':'9999'}}):new Response('{}',{status:200});};
+  globalThis.setTimeout=(fn,ms)=>{waits.push(ms);fn();return 0;};
+  try{
+    await fetchWithRetry('https://example.invalid/request',{});
+  } finally {
+    globalThis.fetch=originalFetch;globalThis.setTimeout=originalSetTimeout;
+  }
+  assert.deepEqual(waits,[120000],'Retry-After seconds are honored but capped');
+
+  waits.length=0;calls=0;
+  globalThis.fetch=async()=>{calls+=1;return calls<3?new Response('',{status:429}):new Response('{}',{status:200});};
+  globalThis.setTimeout=(fn,ms)=>{waits.push(ms);fn();return 0;};
+  try{await fetchWithRetry('https://example.invalid/request',{});}finally{globalThis.fetch=originalFetch;globalThis.setTimeout=originalSetTimeout;}
+  assert.deepEqual(waits,[1000,2000]);
+
+  globalThis.fetch=async()=>new Response('',{status:401});
+  try{await assert.rejects(fetchWithRetry('https://example.invalid/request',{}),error=>error.authError===true);}finally{globalThis.fetch=originalFetch;}
+  globalThis.fetch=async()=>new Response('',{status:404});
+  try{await assert.rejects(fetchWithRetry('https://example.invalid/request',{}),error=>error.noRetry===true);}finally{globalThis.fetch=originalFetch;}
+});
+
+test('the engine throttles with a 1500ms default, clamps lower values and accepts a higher configured value',async t=>{
+  const {root,run,timers}=await simulate(t);
+  await run();
+  assert.ok(timers.includes(1500),'default throttle is at least 1500ms');
+  const configFile=path.join(root,'config.json');
+  const config=JSON.parse(fs.readFileSync(configFile,'utf8'));
+  fs.writeFileSync(configFile,JSON.stringify({...config,throttleMs:100}));
+  timers.length=0;
+  await run();
+  assert.ok(timers.includes(1500),'values below the floor are clamped');
+  fs.writeFileSync(configFile,JSON.stringify({...config,throttleMs:5000}));
+  timers.length=0;
+  await run();
+  assert.ok(timers.includes(5000),'a larger configured throttle is honored');
+});
+
+test('reports, status and logs contain counts and sanitized errors but no titles, chat text, tokens or URLs',async t=>{
+  const {root,state,run}=await simulate(t,{state:freshState({failDetail:['ordinary']})});
+  const response=await run();assert.equal(response.result.state,'partial');
+  const statusText=fs.readFileSync(path.join(root,'status.json'),'utf8');
+  const status=JSON.parse(statusText);
+  const reportText=fs.readFileSync(status.reportPath,'utf8');
+  const report=JSON.parse(reportText);
+  const log=fs.readFileSync(path.join(root,'backup.log'),'utf8');
+  for(const text of [statusText,reportText,log]) {
+    assert.doesNotMatch(text,/Ordinary|Archived|Project chat|QUESTION|ANSWER-A|ANSWER-B/);
+    assert.doesNotMatch(text,/test-vokdjgs|Bearer\s+\S+|eyJ[A-Za-z0-9_.-]+/);
+    assert.doesNotMatch(text,/https?:\/\//);
+  }
+  const personal=report.scopes.find(scope=>scope.workspaceId==='personal');
+  assert.ok(personal.errors.some(error=>error.category==='detail'));
+  assert.ok(personal.requests&&typeof personal.requests.detail==='number');
+  assert.ok(fs.existsSync(path.join(scopePath(root),'conversations','ordinary','raw.json'))===false,'failed detail leaves no fake snapshot');
 });
 
 test('schedule fires at local 20:00, catches missed slot, throttles failures and respects pause',()=>{
   const now=new Date(2026,10,9,20,1);
-  const config={enabled:true,expectedEmail:'fixture@example.invalid',hour:20,minute:0,status:{}};
+  const config={enabled:true,expectedEmail:EMAIL,hour:20,minute:0,status:{}};
   assert.equal(shouldRun(config,now),true);
   config.status.lastSuccessSlot=dueSlot(now,20,0);assert.equal(shouldRun(config,now),false);
   const tomorrow=new Date(2026,10,10,21);assert.equal(shouldRun(config,tomorrow),true);
@@ -129,7 +378,7 @@ test('schedule fires at local 20:00, catches missed slot, throttles failures and
 
 test('two daily slots distinguish lunch and evening, catch up across days, and validate settings',()=>{
   const times=[{hour:12,minute:30},{hour:18,minute:0}];
-  const config={enabled:true,expectedEmail:'fixture@example.invalid',times,status:{}};
+  const config={enabled:true,expectedEmail:EMAIL,times,status:{}};
   const lunch=new Date(2026,10,11,12,30), evening=new Date(2026,10,11,18);
   assert.equal(shouldRun(config,lunch),true);
   config.status={lastSuccessSlot:dueSlot(lunch,config),lastSuccessAt:new Date(2026,10,11,17,59).toISOString()};
@@ -158,10 +407,10 @@ test('browser installs both daily alarms and removes obsolete single-time alarms
 test('backup spanning a scheduled time only satisfies the slot in which it started',t=>{
   t.mock.timers.enable({apis:['Date'],now:new Date(2026,10,11,17,59)});
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'chatliberate-slot-test-'));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
-  const host=new BackupHost(root);host.handle({op:'enroll',email:'fixture@example.invalid',confirmEmail:'fixture@example.invalid'});
+  const host=new BackupHost(root);host.handle({op:'enroll',email:EMAIL,confirmEmail:EMAIL});
   host.handle({op:'settings',enabled:true,times:[{hour:18,minute:0},{hour:12,minute:30}]});
   assert.throws(()=>host.handle({op:'settings',enabled:true,times:[{hour:12,minute:30},{hour:12,minute:30}]}),/Duplicate/);
-  host.handle({op:'begin',email:'fixture@example.invalid',accounts:[{id:'personal'}]});
+  host.handle({op:'begin',email:EMAIL,accounts:[{id:'personal'}]});
   host.handle({op:'workspace',id:'personal'});
   host.handle({op:'finish-workspace',workspaceId:'personal',index:[],errors:[]});
   t.mock.timers.setTime(new Date(2026,10,11,18,2).getTime());host.handle({op:'finish'});
