@@ -442,3 +442,95 @@ test('host rejects traversal, wrong transfer offsets, missing conversations and 
   assert.equal(result.state,'partial');host.handle({op:'finish'});assert.equal(host.config().status.state,'partial');
   assert.equal(fs.existsSync(path.join(root,'latest-success.json')),false);
 });
+
+test('automatic catch-up and manual entry points share one incremental engine and per-run reports',async t=>{
+  const {root,host,run}=await simulate(t);
+  const automatic=await run('automatic:backup-catchup');
+  assert.equal(automatic.result.state,'complete');
+  const first=host.config().status;
+  assert.equal(typeof first.runId,'string');
+  assert.equal(first.fullRange,true);
+  assert.equal(typeof first.reportPath,'string');
+  const firstReport=JSON.parse(fs.readFileSync(first.reportPath));
+  assert.equal(firstReport.schemaVersion,1);
+  assert.equal(firstReport.trigger,'automatic:backup-catchup');
+  assert.equal(firstReport.state,'complete');
+  const reports=()=>fs.readdirSync(path.join(root,'repository','reports')).sort();
+  assert.equal(reports().length,1,'only the engine writes run reports');
+  const manual=await run();
+  assert.equal(manual.result.state,'complete');
+  const second=host.config().status;
+  assert.notEqual(second.runId,first.runId);
+  const secondReport=JSON.parse(fs.readFileSync(second.reportPath));
+  assert.equal(secondReport.trigger,'manual');
+  assert.equal(secondReport.fullRange,true);
+  assert.equal(secondReport.scopes.length,2);
+  for(const scope of secondReport.scopes){
+    assert.equal(scope.state,'complete');
+    assert.equal(scope.requests.detail,0,'a no-op manual run still reuses the incremental engine');
+  }
+  assert.equal(reports().length,2);
+});
+
+test('report request counters equal the mock HTTP calls of a complete run',async t=>{
+  const {root,requests,run}=await simulate(t);
+  const response=await run('automatic:backup-catchup');assert.equal(response.result.state,'complete');
+  const report=JSON.parse(fs.readFileSync(JSON.parse(fs.readFileSync(path.join(root,'status.json'))).reportPath));
+  const kinds=requestKind(requests);
+  const sum=key=>report.scopes.reduce((n,scope)=>n+scope.requests[key],0);
+  assert.equal(sum('index'),kinds.index.length,'index request count matches the mock');
+  assert.equal(sum('detail'),kinds.detail.length,'detail request count matches the mock');
+  assert.equal(sum('attachment'),kinds.attachment.length,'attachment request count matches the mock');
+  const auxiliaryCalls=requests.filter(r=>r.url.pathname==='/backend-api/memories'||r.url.pathname==='/backend-api/user_system_messages').length;
+  assert.equal(sum('auxiliary'),auxiliaryCalls,'auxiliary request count matches the mock');
+  assert.equal(report.scopes.reduce((n,scope)=>n+scope.counts.scanned,0),3);
+  assert.equal(report.scopes.reduce((n,scope)=>n+scope.counts.new,0),3);
+});
+
+test('report slot follows the run start at the scheduling boundary',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date(2026,10,11,17,59)});
+  const before=await simulate(t);
+  assert.equal((await before.run()).result.state,'complete');
+  const beforeReport=JSON.parse(fs.readFileSync(before.host.config().status.reportPath));
+  assert.equal(beforeReport.slot,new Date(2026,10,11,12,30).toISOString(),'a run started before 18:00 belongs to the lunch slot');
+  t.mock.timers.setTime(new Date(2026,10,11,18,0).getTime());
+  const at=await simulate(t);
+  assert.equal((await at.run()).result.state,'complete');
+  const atReport=JSON.parse(fs.readFileSync(at.host.config().status.reportPath));
+  assert.equal(atReport.slot,new Date(2026,10,11,18,0).toISOString(),'a run started at 18:00 belongs to the evening slot');
+});
+
+test('a complete no-op updates the slot and latest-success; partial and forceCurrent runs do not',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:new Date(2026,10,11,19,0)});
+  const {root,host,run}=await simulate(t);
+  assert.equal((await run('automatic:backup-daily-1800')).result.state,'complete');
+  const latestFirst=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  assert.equal(latestFirst.fullRange,true);
+  t.mock.timers.setTime(new Date(2026,10,11,19,5).getTime());
+  assert.equal((await run()).result.state,'complete');
+  const latestSecond=JSON.parse(fs.readFileSync(path.join(root,'latest-success.json')));
+  assert.notEqual(latestSecond.runId,latestFirst.runId,'a complete no-op advances latest-success');
+  assert.equal(latestSecond.slot,new Date(2026,10,11,18,0).toISOString());
+  const afterNoop=host.config().status;
+  assert.equal(afterNoop.lastSuccessSlot,new Date(2026,10,11,18,0).toISOString());
+  assert.equal(shouldRun(host.config(),new Date()),false,'a complete no-op satisfies the slot');
+
+  assert.equal((await run('manual',{forceCurrent:true})).result.state,'complete');
+  const forcedStatus=host.config().status;
+  assert.equal(forcedStatus.fullRange,false);
+  assert.equal(forcedStatus.state,'complete');
+  const forcedReport=JSON.parse(fs.readFileSync(forcedStatus.reportPath));
+  assert.equal(forcedReport.fullRange,false,'forceCurrent reports its narrower range');
+  assert.equal(forcedStatus.lastSuccessAt,afterNoop.lastSuccessAt);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,'latest-success.json'))),latestSecond,'forceCurrent never consumes full-range success');
+
+  const partial=await simulate(t,{state:freshState({failDetail:['ordinary']})});
+  const partialResult=await partial.run('automatic:backup-catchup');
+  assert.equal(partialResult.result.state,'partial');
+  assert.equal(fs.existsSync(path.join(partial.root,'latest-success.json')),false);
+  const partialConfig=partial.host.config();
+  assert.equal(partialConfig.status.lastSuccessSlot,undefined);
+  assert.equal(shouldRun(partialConfig,new Date()),true,'a partial run leaves the slot due');
+  assert.equal(shouldRun(partialConfig,new Date(),Date.now()),false,'failed attempts stay throttled for 30 minutes');
+  assert.equal(shouldRun(partialConfig,new Date(Date.now()+31*60*1000)),true,'the retry becomes allowed after 30 minutes');
+});

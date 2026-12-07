@@ -78,15 +78,16 @@ function listingItem(item, extra = {}) {
   };
 }
 
-async function sendIndexPage(workspaceId, items) {
+async function sendIndexPage(workspaceId, items, indexRequests) {
   if (!items.length) return;
-  await send('index-page',{ workspaceId, items, done:false });
+  await send('index-page',{ workspaceId, items, done:false, indexRequests });
 }
 
 // Scan the ordinary, archived and project listings without ever reducing scope.
 // A failed list keeps every page already discovered and is reported as an index
 // error; only an error-free, done scan can reconcile cloud-missing state.
 async function inventoryWorkspace(session, workspaceId, throttle, errors) {
+  let indexRequests = 0;
   for (const archived of [false, true]) {
     let offset = 0;
     let hasMore = true;
@@ -94,11 +95,12 @@ async function inventoryWorkspace(session, workspaceId, throttle, errors) {
     try {
       while (hasMore) {
         await throttle.wait();
+        indexRequests += 1;
         const { items, has_more:pageHasMore } = await fetchConversationIndexPage(session,{ offset, limit:100, archived });
         const signature = items.map(item => item.id).join('\0');
         if (signature && signature === previousPage) throw new Error('Repeated conversation page; index changed or pagination failed');
         previousPage = signature;
-        await sendIndexPage(workspaceId, items.map(item => listingItem(item,{ archived })));
+        await sendIndexPage(workspaceId, items.map(item => listingItem(item,{ archived })), indexRequests);
         offset += items.length;
         hasMore = pageHasMore;
         if (hasMore && !items.length) throw new Error('Empty conversation page before end of index');
@@ -112,6 +114,7 @@ async function inventoryWorkspace(session, workspaceId, throttle, errors) {
   let projects = [];
   try {
     await throttle.wait();
+    indexRequests += 1;
     projects = await fetchProjects(session);
   } catch (error) {
     pushError(errors,'index',error);
@@ -126,6 +129,7 @@ async function inventoryWorkspace(session, workspaceId, throttle, errors) {
     try {
       while (hasMore) {
         await throttle.wait();
+        indexRequests += 1;
         const { items, nextCursor } = await fetchProjectConversationPage(session, project.id, cursor);
         const signature = items.map(item => item.id).join('\0');
         if (signature && signature === previousPage) throw new Error('Repeated project conversation page');
@@ -134,7 +138,7 @@ async function inventoryWorkspace(session, workspaceId, throttle, errors) {
           archived:item.is_archived===true || item._archived===true,
           projectId:project.id,
           projectName:project.name,
-        })));
+        })), indexRequests);
         if (nextCursor && nextCursor === cursor) throw new Error('Repeated project cursor');
         if (nextCursor && !items.length) throw new Error('Empty project conversation page before end');
         cursor = nextCursor;
@@ -148,7 +152,7 @@ async function inventoryWorkspace(session, workspaceId, throttle, errors) {
   }
 
   const complete = errors.length === 0;
-  await send('index-page',{ workspaceId, items:[], done:true, complete, errors });
+  await send('index-page',{ workspaceId, items:[], done:true, complete, errors, indexRequests });
   return complete;
 }
 

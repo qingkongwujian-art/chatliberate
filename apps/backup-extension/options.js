@@ -7,7 +7,7 @@ async function refresh(){
  const c=await request('status');
  if(!dirty){$('enabled').checked=c.enabled;[c.times[0],c.times[1]].forEach((t,i)=>{$(i?'time2':'time').value=t?String(t.hour).padStart(2,'0')+':'+String(t.minute).padStart(2,'0'):'';});}
  $('summary').textContent=(stateNames[c.status.state]||c.status.state)+(c.lastError?'；'+c.lastError:'');
- $('details').textContent=JSON.stringify({保存位置:c.root,绑定账号:c.expectedEmail,当前状态:c.status.state,阶段:c.status.phase,进度:c.status.current,总数:c.status.total,本次目录:c.status.runDir,最近成功:c.status.lastSuccessAt,问题:c.status.problem},null,2);
+ $('details').textContent=JSON.stringify({保存位置:c.root,仓库位置:c.status.repositoryRoot,绑定账号:c.expectedEmail,当前状态:c.status.state,全范围运行:c.status.fullRange,阶段:c.status.phase,进度:c.status.current,总数:c.status.total,本次报告:c.status.reportPath,最近成功:c.status.lastSuccessAt,最近成功时段:c.status.lastSuccessSlot,问题:c.status.problem},null,2);
  $('run').disabled=c.running||!c.expectedEmail;$('bind').disabled=c.running;
  if(c.expectedEmail)$('identity').textContent='已绑定账号：'+c.expectedEmail;
 }

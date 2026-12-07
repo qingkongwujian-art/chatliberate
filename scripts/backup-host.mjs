@@ -79,6 +79,27 @@ export class BackupHost {
   repositoryOptions() {
     return { faults: this.repositoryFaults };
   }
+  // One structural report entry per scope. Shared by successful and failed runs
+  // so both report shapes stay identical and machine-checkable.
+  scopeReports(run, repository = this.repository) {
+    return run.accounts.map(a => {
+      const ws = run.scopes.get(a.id);
+      return {
+        workspaceId: a.id,
+        state: ws?.finishState ?? 'failed',
+        indexComplete: ws?.indexComplete === true,
+        conversationCount: repository.conversationCount(run.email, a.id),
+        counts: { ...(ws?.stats ?? freshRepoStats()), planned: ws?.planned.size ?? 0, committed: ws?.committed.size ?? 0 },
+        attachmentsDownloaded: ws?.stats.attachmentsDownloaded ?? 0,
+        attachmentsReused: ws?.stats.attachmentsReused ?? 0,
+        attachmentsFailed: ws?.stats.attachmentsFailed ?? 0,
+        auxiliary: ws?.stats.auxiliary ?? {},
+        requests: { ...(ws?.stats.requests ?? freshRepoStats().requests) },
+        durationMs: typeof ws?.startedAt === 'number' ? Date.now() - ws.startedAt : null,
+        errors: ws?.finishErrors ?? [],
+      };
+    });
+  }
   acquireLock() {
     const lockFile = path.join(this.root, 'backup.lock');
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -240,7 +261,7 @@ export class BackupHost {
           transfers: new Map(),
           sharedErrors: [],
         };
-        this.status('running', { runId, phase: 'repository' });
+        this.status('running', { runId, phase: 'repository', fullRange: options.forceCurrent !== true, slot: dueSlot(new Date(this.repoRun.startedAt), c) });
         this.log('repository-started', { runId, workspaceCount: m.accounts.length });
         return { runId, repositoryRoot: this.repository.dir, scopes: [...scopes.keys()].map(workspaceId => ({ workspaceId })) };
       } catch (error) {
@@ -315,7 +336,12 @@ export class BackupHost {
       }
       ws.indexPages += 1;
       ws.indexDuplicates += duplicates;
-      ws.stats.requests.index += 1;
+      // Content reports the real index fetches it issued (list pages, sidebar,
+      // project pages) so the run report matches the network calls, not the
+      // number of index messages.
+      ws.stats.requests.index = typeof m.indexRequests === 'number'
+        ? m.indexRequests
+        : ws.stats.requests.index + 1;
       ws.indexErrors.push(...errors);
       ws.stats.scanned = ws.index.size;
       let result = { ok: true, complete: false, scanned: ws.index.size, duplicates: ws.indexDuplicates };
@@ -540,26 +566,14 @@ export class BackupHost {
       const overlaps = [...owners.entries()].filter(([, ids]) => new Set(ids).size > 1).map(([id]) => id);
       const sharedErrors = [...run.sharedErrors];
       if (overlaps.length) sharedErrors.push({ category: 'workspace-overlap', message: `${overlaps.length} conversation ids appear in more than one workspace` });
-      const scopes = run.accounts.map(a => {
-        const ws = run.scopes.get(a.id);
-        return {
-          workspaceId: a.id,
-          state: ws?.finishState ?? 'partial',
-          indexComplete: ws?.indexComplete === true,
-          conversationCount: this.repository.conversationCount(run.email, a.id),
-          counts: { ...(ws?.stats ?? freshRepoStats()), planned: ws?.planned.size ?? 0, committed: ws?.committed.size ?? 0 },
-          attachmentsDownloaded: ws?.stats.attachmentsDownloaded ?? 0,
-          attachmentsReused: ws?.stats.attachmentsReused ?? 0,
-          attachmentsFailed: ws?.stats.attachmentsFailed ?? 0,
-          auxiliary: ws?.stats.auxiliary ?? {},
-          requests: { ...(ws?.stats.requests ?? freshRepoStats().requests) },
-          durationMs: typeof ws?.startedAt === 'number' ? Date.now() - ws.startedAt : null,
-          errors: ws?.finishErrors ?? [],
-        };
-      });
+      const scopes = this.scopeReports(run);
       const state = sharedErrors.length || scopes.some(s => s.state !== 'complete') ? 'partial' : 'complete';
+      // Per-run result and full-range scheduling success are distinct: only a
+      // complete full-range run (including a no-op) may satisfy a slot.
+      const slot = dueSlot(new Date(run.startedAt), json(this.configFile));
+      const fullRange = run.options.forceCurrent !== true;
       const reportPath = this.repository.writeReport(run.runId, {
-        schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state,
+        schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, slot, startedAt: run.startedAt, finishedAt, state, fullRange,
         indexComplete: scopes.every(s => s.indexComplete), errors: sharedErrors, scopes,
       });
       const details = {
@@ -567,14 +581,15 @@ export class BackupHost {
         reportPath,
         repositoryRoot: this.repository.dir,
         phase: state,
+        fullRange,
+        slot,
         current: scopes.reduce((n, s) => n + s.conversationCount, 0),
         problem: state === 'complete' ? null : 'Some scopes did not complete; see the repository report',
       };
-      const fullRange = run.options.forceCurrent !== true;
       if (state === 'complete' && fullRange) {
         details.lastSuccessAt = finishedAt;
-        details.lastSuccessSlot = dueSlot(new Date(run.startedAt), json(this.configFile));
-        writeJson(path.join(this.root, 'latest-success.json'), { runId: run.runId, reportPath, repositoryRoot: this.repository.dir, finishedAt });
+        details.lastSuccessSlot = slot;
+        writeJson(path.join(this.root, 'latest-success.json'), { runId: run.runId, reportPath, repositoryRoot: this.repository.dir, fullRange: true, slot, finishedAt });
       }
       this.status(state, details);
       this.log('repository-finished', { runId: run.runId, state });
@@ -781,17 +796,29 @@ export class BackupHost {
     if (this.repoRun) {
       const run = this.repoRun;
       const finishedAt = new Date().toISOString();
+      const slot = dueSlot(new Date(run.startedAt), json(this.configFile));
+      const fullRange = run.options.forceCurrent !== true;
+      const message = String(reason ?? 'Backup failed').slice(0, 300);
       try {
         const repository = this.repository ?? new BackupRepository(this.root, this.repositoryOptions());
         for (const account of run.accounts) {
           try { repository.cleanupTransfers(run.email, account.id); } catch { /* best effort */ }
         }
         run.transfers.clear();
+        // Scopes that never finished are failed; scopes that already finished keep
+        // their own result so the report stays localizable.
+        for (const ws of run.scopes.values()) {
+          if (!ws.finishState) {
+            ws.finishState = 'failed';
+            ws.finishErrors.push({ category: 'unknown', message });
+          }
+        }
+        const scopes = this.scopeReports(run, repository);
         const reportPath = repository.writeReport(run.runId, {
-          schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state: 'failed',
-          scopes: run.accounts.map(a => ({ workspaceId: a.id, state: 'failed', errors: [{ category: 'unknown', message: String(reason ?? 'Backup failed').slice(0, 300) }] })),
+          schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, slot, startedAt: run.startedAt, finishedAt, state: 'failed', fullRange,
+          indexComplete: scopes.every(scope => scope.indexComplete), errors: [{ category: 'run', message }], scopes,
         });
-        this.status('failed', { runId: run.runId, reportPath, phase: 'failed', problem: String(reason ?? 'Backup failed').slice(0, 600) });
+        this.status('failed', { runId: run.runId, reportPath, phase: 'failed', fullRange, slot, problem: String(reason ?? 'Backup failed').slice(0, 600) });
         this.log('repository-failed', { runId: run.runId });
       } catch {
         this.status('failed', { problem: String(reason ?? 'Backup failed').slice(0, 600) });

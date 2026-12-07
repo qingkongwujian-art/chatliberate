@@ -52,7 +52,7 @@ async function setupAlarms(config) {
   for(const time of times)await chrome.alarms.create('backup-daily-'+String(time.hour).padStart(2,'0')+String(time.minute).padStart(2,'0'),{when:nextRun(new Date(),time.hour,time.minute)});
   await native('schedule-evidence',{times,enabled:config.enabled,alarms:await chrome.alarms.getAll()});
 }
-async function runBackup(trigger='manual') {
+async function runBackup(trigger='manual',options) {
   if (running) throw new Error('Backup already running');
   running=true;
   let tab;
@@ -62,7 +62,8 @@ async function runBackup(trigger='manual') {
     const c=await native('config');
     if (!c.expectedEmail) throw new Error('Bind the intended account first');
     ({tab}=await chatTab());
-    const reply=await chrome.tabs.sendMessage(tab.id,{type:'backup-run',trigger});
+    // Automatic and manual entries share this one incremental engine path.
+    const reply=await chrome.tabs.sendMessage(tab.id,{type:'backup-run',trigger,options:options&&typeof options==='object'?options:undefined});
     if (!reply?.ok) throw new Error(reply?.error||'Browser backup failed');
     await chrome.action.setBadgeText({text:reply.result.state==='complete'?'OK':'!'});
     return await native('config');
