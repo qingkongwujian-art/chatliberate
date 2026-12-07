@@ -2,7 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { unzipSync } from 'fflate';
-import { extractFileReferences, memoriesToMarkdown, customInstructionsToMarkdown, normalizeConversationSummary } from '../packages/core/dist/index.js';
+import {
+  extractFileReferences,
+  memoriesToMarkdown,
+  customInstructionsToMarkdown,
+  normalizeConversationSummary,
+  conversationToMarkdown,
+  markdownExportPath,
+  buildExportIndexMarkdown,
+} from '../packages/core/dist/index.js';
 
 export const SCHEMA_VERSION = 1;
 const SAFE = /^[a-zA-Z0-9_-]{1,180}$/;
@@ -893,6 +901,11 @@ export class BackupRepository {
     const reason = typeof freshnessValue.reason === 'string' && freshnessValue.reason.trim()
       ? freshnessValue.reason.trim()
       : (trusted ? 'verified' : 'pending-index-reconciliation');
+    // Carry the previous derived location forward: Markdown is derived after the
+    // raw commit, and only a recorded old path lets that pass remove the stale
+    // derived file after writing and verifying the new one. Hashes stay stale on
+    // purpose so the next derivation pass rewrites the content.
+    const previousMarkdown = this.readMetaInScope(scope, id)?.markdown ?? null;
     const meta = {
       schemaVersion: SCHEMA_VERSION,
       id,
@@ -903,7 +916,7 @@ export class BackupRepository {
       snapshot: { sha256: digest, bytes: buffer.length, fetchedAt, valid: true },
       freshness: { trusted, reason },
       cloudMissing: null,
-      markdown: null,
+      markdown: previousMarkdown,
       updatedAt: new Date().toISOString(),
     };
     // Additive provenance only: imported snapshots keep their normal snapshot
@@ -1109,6 +1122,210 @@ export class BackupRepository {
   conversationCount(email, workspaceId) {
     const scope = this.scope(email, workspaceId);
     return Object.keys(this.readCatalog(scope).conversations).length;
+  }
+
+  /* ---------- derived Markdown ---------- */
+
+  // Extension of a stored attachment, taken from the recorded fileName/path.
+  // Unknown extensions stay empty so the rendered link has no suffix until a
+  // repair supplies one (which then changes layoutHash).
+  attachmentExtension(entry) {
+    if (!entry || typeof entry !== 'object') return '';
+    const name = typeof entry.fileName === 'string' && entry.fileName ? entry.fileName : entry.path;
+    if (typeof name !== 'string' || !name) return '';
+    const ext = path.extname(name);
+    return /^\.[a-zA-Z0-9]{1,16}$/.test(ext) ? ext : '';
+  }
+
+  // Delete one old derived path after the replacement was written and recorded.
+  // Only paths inside this scope's markdown/ tree are eligible, and a path that
+  // another conversation's metadata still points at is left alone.
+  removeDerivedPath(scope, markdownRoot, relative, keepId) {
+    if (typeof relative !== 'string' || !relative.startsWith('markdown/')) return false;
+    const parts = relative.split('/').slice(1);
+    if (!parts.length || parts.some(part => !part || part === '.' || part === '..' || part.includes('\\') || part.includes('\0'))) return false;
+    for (const entry of safeReaddir(resolveWithin(scope.dir, 'conversations'))) {
+      if (!entry.isDirectory() || entry.name === keepId || entry.name.startsWith('.') || !SAFE.test(entry.name)) continue;
+      const other = this.readMetaInScope(scope, entry.name);
+      if (other?.markdown?.path === relative) return false;
+    }
+    let target;
+    try { target = resolveWithin(markdownRoot, ...parts); } catch { return false; }
+    if (!fs.existsSync(target)) return false;
+    fs.rmSync(target, { force: true });
+    // Prune empty directories left behind by a move, never the markdown root.
+    let dir = path.dirname(target);
+    while (dir.startsWith(markdownRoot + path.sep)) {
+      try {
+        if (fs.readdirSync(dir).length) break;
+        fs.rmdirSync(dir);
+      } catch { break; }
+      dir = path.dirname(dir);
+    }
+    return true;
+  }
+
+  // Derive markdown and INDEX.md for every conversation in one scope from the
+  // authoritative raw bytes, listing annotations and recorded attachment
+  // extensions. Unchanged files are neither rewritten nor mtime-touched. A
+  // changed title/archive/project value writes the new path first, records it
+  // in meta/catalog, then removes only the old derived path.
+  deriveMarkdown({ email, workspaceId } = {}) {
+    const scope = this.scope(email, workspaceId);
+    const files = this.readFiles(scope);
+    const catalog = this.readCatalog(scope);
+    const convRoot = resolveWithin(scope.dir, 'conversations');
+    const markdownRoot = resolveWithin(scope.dir, 'markdown');
+    fs.mkdirSync(markdownRoot, { recursive: true });
+    const counts = { markdownWritten: 0, markdownRepaired: 0, markdownUnchanged: 0 };
+    const errors = [];
+    const entries = [];
+    let catalogChanged = false;
+    const ids = safeReaddir(convRoot)
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && SAFE.test(entry.name))
+      .map(entry => entry.name)
+      .sort();
+    for (const id of ids) {
+      const meta = this.readMetaInScope(scope, id);
+      if (!meta || meta.snapshot?.valid !== true) continue;
+      let rawBytes;
+      let raw;
+      try {
+        rawBytes = fs.readFileSync(resolveWithin(convRoot, id, 'raw.json'));
+        raw = JSON.parse(rawBytes.toString('utf8').replace(/^\uFEFF/, ''));
+      } catch { continue; }
+      const listing = meta.listing && typeof meta.listing === 'object' ? meta.listing : {};
+      const projectName = typeof listing.projectName === 'string' && listing.projectName ? listing.projectName : undefined;
+      const archived = listing.archived === true || raw.is_archived === true;
+      const pathInfo = markdownExportPath(raw, { projectName, archived });
+      const fileExtMap = new Map();
+      let refs = [];
+      try { refs = extractFileReferences(raw) ?? []; } catch { refs = []; }
+      for (const ref of refs) {
+        const fileId = ref?.fileId;
+        if (typeof fileId !== 'string' || !fileId || fileExtMap.has(fileId)) continue;
+        const ext = this.attachmentExtension(files[fileId]);
+        if (ext) fileExtMap.set(fileId, ext);
+      }
+      const layout = {
+        path: pathInfo.path,
+        filesRelPath: pathInfo.filesRelPath,
+        projectName: pathInfo.projectName ?? null,
+        archived: pathInfo.archived === true,
+        extensions: [...fileExtMap.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+      };
+      const layoutHash = canonicalHash(layout);
+      const sourceHash = sha256(rawBytes);
+      const existing = meta.markdown && typeof meta.markdown === 'object' ? meta.markdown : null;
+      const parts = pathInfo.path.split('/').slice(1);
+      let target = null;
+      try { target = resolveWithin(markdownRoot, ...parts); } catch { continue; }
+      let diskHash = null;
+      try { if (fs.existsSync(target)) diskHash = sha256(fs.readFileSync(target)); } catch { diskHash = null; }
+      if (
+        existing && existing.path === pathInfo.path && existing.sourceHash === sourceHash
+        && existing.layoutHash === layoutHash && diskHash !== null && diskHash === existing.sha256
+      ) {
+        counts.markdownUnchanged += 1;
+      } else {
+        let content;
+        try {
+          content = conversationToMarkdown(raw, {
+            includeAllBranches: true,
+            fileExtMap,
+            filesRelPath: pathInfo.filesRelPath,
+            projectName: pathInfo.projectName,
+          });
+        } catch (error) {
+          errors.push({ category: 'markdown', message: sanitizeFailure(error) });
+          continue;
+        }
+        const contentSha = sha256(Buffer.from(content, 'utf8'));
+        let wrote = false;
+        if (diskHash !== contentSha) {
+          try {
+            this.fault('beforeMarkdownWrite', { kind: 'markdown', id, file: target, phase: 'markdown' });
+            atomicWrite(target, content);
+            // Read back: only verified bytes may be recorded as the derived state.
+            if (sha256(fs.readFileSync(target)) !== contentSha) throw new Error('Markdown read-back verification failed');
+          } catch (error) {
+            errors.push({ category: 'markdown', message: sanitizeFailure(error) });
+            continue;
+          }
+          wrote = true;
+        }
+        const nextMeta = {
+          ...meta,
+          markdown: {
+            path: pathInfo.path,
+            sha256: contentSha,
+            sourceHash,
+            layoutHash,
+            builtAt: new Date().toISOString(),
+          },
+          updatedAt: new Date().toISOString(),
+        };
+        try {
+          atomicWriteJson(resolveWithin(convRoot, id, 'meta.json'), nextMeta);
+        } catch (error) {
+          errors.push({ category: 'markdown', message: sanitizeFailure(error) });
+          continue;
+        }
+        // Only after the new path is written, verified and recorded may the
+        // previous derived path go away. Raw and other conversations are untouched.
+        if (existing && typeof existing.path === 'string' && existing.path !== pathInfo.path) {
+          try { this.removeDerivedPath(scope, markdownRoot, existing.path, id); }
+          catch (error) { errors.push({ category: 'markdown', message: sanitizeFailure(error) }); }
+        }
+        if (wrote) {
+          if (existing) counts.markdownRepaired += 1;
+          else counts.markdownWritten += 1;
+        } else counts.markdownUnchanged += 1;
+        const item = this.inventoryItem(nextMeta, scope.dir, files);
+        if (item) catalog.conversations[id] = item;
+        else delete catalog.conversations[id];
+        catalogChanged = true;
+      }
+      entries.push({
+        title: raw.title ?? listing.title ?? 'Untitled',
+        id,
+        path: pathInfo.path,
+        createTime: raw.create_time ?? meta.createTime ?? null,
+        updateTime: raw.update_time ?? listing.updateTime ?? null,
+        projectName: pathInfo.projectName,
+        archived: pathInfo.archived === true,
+      });
+    }
+    // INDEX.md is deterministic: its timestamp is derived from the exported
+    // conversations, so an unchanged scope reproduces identical bytes.
+    const stamps = entries
+      .map(entry => Number(entry.updateTime ?? entry.createTime ?? 0))
+      .filter(value => Number.isFinite(value) && value > 0);
+    const exportedAt = stamps.length ? new Date(Math.max(...stamps) * 1000).toISOString() : 'unknown';
+    const projectCount = new Set(entries.map(entry => entry.projectName).filter(Boolean)).size;
+    const indexMarkdown = buildExportIndexMarkdown(entries, {
+      exportedAt,
+      conversationCount: entries.length,
+      projectCount,
+    });
+    const indexFile = resolveWithin(scope.dir, 'INDEX.md');
+    let previousIndex = null;
+    try { previousIndex = fs.readFileSync(indexFile, 'utf8'); } catch { previousIndex = null; }
+    let indexUpdated = false;
+    if (previousIndex !== indexMarkdown) {
+      try {
+        atomicWrite(indexFile, indexMarkdown);
+        if (fs.readFileSync(indexFile, 'utf8') !== indexMarkdown) throw new Error('INDEX.md read-back verification failed');
+        indexUpdated = true;
+      } catch (error) {
+        errors.push({ category: 'markdown', message: sanitizeFailure(error) });
+      }
+    }
+    if (catalogChanged) {
+      try { atomicWriteJson(resolveWithin(scope.dir, 'catalog.json'), catalog); }
+      catch (error) { errors.push({ category: 'markdown', message: sanitizeFailure(error) }); }
+    }
+    return { ...counts, indexUpdated, errors };
   }
 
   readConversation(email, workspaceId, id) {

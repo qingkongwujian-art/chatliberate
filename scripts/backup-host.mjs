@@ -477,6 +477,11 @@ export class BackupHost {
       if (uncommitted.length) errors.push({ category: 'commit', message: `${uncommitted.length} planned conversations were not committed` });
       if (deferred.length) errors.push({ category: 'attachments', message: `${deferred.length} conversations still need ${deferredRefs} attachments (missing/failed/corrupt/unverified)` });
       if (!ws.indexComplete) errors.push({ category: 'index', message: 'Conversation index was incomplete' });
+      // Derive Markdown for every conversation in the scope: raw commits may be
+      // followed by attachment repairs, so this pass (not the commit) is the
+      // single place that reconciles derived files, INDEX and repaired gaps.
+      const markdown = this.repository.deriveMarkdown({ email: run.email, workspaceId });
+      errors.push(...markdown.errors);
       const conversationCount = this.repository.conversationCount(run.email, workspaceId);
       ws.finished = true;
       ws.finishState = errors.length ? 'partial' : 'complete';
@@ -488,6 +493,10 @@ export class BackupHost {
         committed: ws.committed.size,
         deferred: deferred.length,
         repaired: repaired.length,
+        markdownWritten: markdown.markdownWritten,
+        markdownRepaired: markdown.markdownRepaired,
+        markdownUnchanged: markdown.markdownUnchanged,
+        markdownIndexUpdated: markdown.indexUpdated,
         attachmentsDownloaded: ws.stats.attachmentsDownloaded,
         attachmentsReused: ws.stats.attachmentsReused,
         attachmentsFailed: ws.stats.attachmentsFailed,
