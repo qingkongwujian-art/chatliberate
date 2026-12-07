@@ -134,7 +134,9 @@ function finish(host, workspaceId) {
 }
 
 // Complete first run: publish the whole index, commit every planned payload.
-function firstRun(root, items, payloads) {
+// `complete` may be false when the fixture deliberately leaves an attachment
+// missing (the body is still durable, the run is honestly partial).
+function firstRun(root, items, payloads, { complete = true } = {}) {
   const host = new BackupHost(root);
   enroll(host);
   begin(host);
@@ -145,8 +147,8 @@ function firstRun(root, items, payloads) {
     commit(host, 'personal', payloads.get(item.id), item.summary);
   }
   const finished = finish(host, 'personal');
-  assert.equal(finished.state, 'complete');
-  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+  assert.equal(finished.state, complete ? 'complete' : 'partial');
+  assert.equal(host.handle({ op: 'run-finish' }).state, complete ? 'complete' : 'partial');
   return { host, planned, finished };
 }
 
@@ -365,6 +367,7 @@ test('an attachment repair updates only the affected derived link', async t => {
       ['conv-image', conversationWithImage('conv-image', 'file-img', { title: 'Picture', updateTime: 1700000100 })],
       ['conv-plain', conversation('conv-plain', { title: 'Plain', updateTime: 1700000050 })],
     ]),
+    { complete: false },
   );
   const scope = scopePath(root);
   const imagePath = readMeta(root, 'conv-image').markdown.path;

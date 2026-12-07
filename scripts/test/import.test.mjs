@@ -339,3 +339,39 @@ test('interrupted import is idempotent and completes on rerun without duplicatin
   assert.equal(ledger.sources['runs/run-crash'].status, 'complete');
   assert.equal(treeHash(runDir), sourceBefore, 'source must remain unchanged across the retry');
 });
+
+test('the first repository initialization imports a valid legacy run automatically and read-only', async t => {
+  const root = tempRoot(t);
+  writeRun(root, {
+    runId: 'run-first',
+    conversations: [{ id: 'legacy-first', payload: conversation('legacy-first', { title: 'Legacy First', update_time: 1700001000 }) }],
+    files: [{ id: 'file-first', name: 'file-first.txt', data: Buffer.from('legacy-bytes') }],
+  });
+  const runDir = path.join(root, 'runs', 'run-first');
+  const sourceBefore = treeHash(runDir);
+  const host = new BackupHost(root);
+  enroll(host);
+
+  const started = host.handle({ op: 'repo-begin', email: EMAIL, accounts: [{ id: 'personal' }], trigger: 'manual' });
+  assert.equal(started.scopes.length, 1, 'the new backup still opens its scopes');
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'conversations', 'legacy-first', 'raw.json')), true, 'first run imports before opening scopes');
+  const ledger = readJsonFile(path.join(root, 'repository', 'imports', 'ledger.json'));
+  assert.equal(ledger.sources['runs/run-first'].status, 'complete');
+  assert.equal(treeHash(runDir), sourceBefore, 'the legacy source stays read-only');
+  host.handle({ op: 'abort', reason: 'test cleanup' });
+});
+
+test('a broken legacy source cannot block the first repository initialization', async t => {
+  const root = tempRoot(t);
+  // A run without a manifest is unreadable: the importer must quarantine it and
+  // the new backup must still start.
+  const brokenDir = path.join(root, 'runs', 'run-broken');
+  fs.mkdirSync(brokenDir, { recursive: true });
+  fs.writeFileSync(path.join(brokenDir, 'manifest.json'), '{not json');
+  const host = new BackupHost(root);
+  enroll(host);
+  const started = host.handle({ op: 'repo-begin', email: EMAIL, accounts: [{ id: 'personal' }], trigger: 'manual' });
+  assert.equal(started.scopes.length, 1);
+  assert.equal(fs.existsSync(path.join(root, 'repository', 'schema.json')), true);
+  host.handle({ op: 'abort', reason: 'test cleanup' });
+});

@@ -218,14 +218,16 @@ test('missing and failed attachments are independent of the raw snapshot and ret
   publishIndex(host, 'personal', [listing('conv-file', { title: 'File', updateTime: 1700000100 })]);
   const planned = planAll(host, 'personal');
   commit(host, 'personal', conversationWithAttachment('conv-file', 'file-att', { title: 'File', update_time: 1700000100 }), planned.items[0].summary);
-  // No attachment transfer: the conversation body is committed and valid. The
-  // missing file is an independent state and does not fail the body snapshot;
-  // the next run plans only the attachment repair.
+  // No attachment transfer: the conversation body is committed and valid, but
+  // the run is partial because a referenced attachment is still missing; the
+  // next run plans only the attachment repair.
   const firstFinish = finish(host, 'personal');
-  assert.equal(firstFinish.state, 'complete');
+  assert.equal(firstFinish.state, 'partial');
+  assert.equal(firstFinish.counts.deferred, 1);
   assert.equal(firstFinish.counts.attachmentsDownloaded, 0);
   assert.equal(firstFinish.counts.attachmentsFailed, 0);
-  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'partial');
+  assert.equal(fs.existsSync(path.join(root, 'latest-success.json')), false, 'a missing attachment blocks latest-success');
   assert.equal(readMeta(root, 'conv-file').snapshot.valid, true);
   assert.equal(fs.existsSync(path.join(scopePath(root), 'conversations', 'conv-file', 'raw.json')), true);
   assert.equal(readMeta(root, 'conv-file').freshness.trusted, true);

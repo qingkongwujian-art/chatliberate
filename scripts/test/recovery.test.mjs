@@ -263,3 +263,36 @@ test('exclusive lock rejects concurrent hosts and recovers dead/stale locks', as
   assert.throws(() => second.handle({ op: 'repo-begin', email: EMAIL, accounts: [{ id: 'personal' }] }), /Another backup process is running/);
   host.handle({ op: 'abort', reason: 'test cleanup' });
 });
+
+test('concurrent stale-lock reclaim yields exactly one lock holder', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  const hostUrl = new URL('../backup-host.mjs', import.meta.url).href;
+  const script = `import { BackupHost } from ${JSON.stringify(hostUrl)};
+const host = new BackupHost(process.argv[1]);
+try {
+  host.handle({ op: 'repo-begin', email: '${EMAIL}', accounts: [{ id: 'personal' }] });
+  console.log('HOLDER');
+  setTimeout(() => { host.handle({ op: 'abort', reason: 'done' }); process.exit(0); }, 700);
+} catch (error) {
+  console.log('LOSER:' + error.message);
+  process.exit(0);
+}`;
+  for (let round = 0; round < 3; round += 1) {
+    // Every round starts with the same stale lock both hosts must reclaim.
+    fs.writeFileSync(path.join(root, 'backup.lock'), '999999');
+    const children = [0, 1].map(() => spawn(process.execPath, ['--input-type=module', '-e', script, root], { stdio: ['ignore', 'pipe', 'inherit'] }));
+    const outputs = await Promise.all(children.map(child => new Promise((resolve, reject) => {
+      let output = '';
+      child.stdout.on('data', data => { output += data; });
+      child.once('error', reject);
+      child.once('close', () => resolve(output));
+    })));
+    const holders = outputs.filter(output => output.includes('HOLDER')).length;
+    assert.equal(holders, 1, `round ${round}: exactly one host may hold the reclaimed lock (${outputs.join(' | ')})`);
+    assert.ok(outputs.some(output => /LOSER:.*(Another backup process is running|Lock guard is busy)/.test(output)), `round ${round}: the loser must be refused (${outputs.join(' | ')})`);
+    assert.equal(fs.existsSync(path.join(root, 'backup.lock')), false, 'the winner releases the lock');
+    assert.equal(fs.existsSync(path.join(root, 'backup.lock.guard')), false, 'no guard is left behind');
+  }
+});

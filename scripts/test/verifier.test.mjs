@@ -30,7 +30,7 @@ function writeFile(file,data){
 const RAW={conversation_id:'ordinary',title:'Ordinary',create_time:1700000000,update_time:1700000100,current_node:'a',mapping:{
   root:{id:'root',parent:null,children:['u'],message:null},
   u:{id:'u',parent:'root',children:['a'],message:{author:{role:'user'},content:{content_type:'text',parts:['QUESTION TEXT']}}},
-  a:{id:'a',parent:'u',children:[],message:{author:{role:'assistant'},content:{content_type:'text',parts:['ANSWER TEXT']}}},
+  a:{id:'a',parent:'u',children:[],message:{author:{role:'assistant'},content:{content_type:'multimodal_text',parts:['ANSWER TEXT',{content_type:'file',asset_pointer:'file-service://file-abc',size_bytes:16,metadata:{name:'file-abc.txt'}}]}}},
 }};
 const COUNTS={scanned:1,new:1,updated:0,skipped:0,uncertain:0,forced:0,failed:0,cloudMissing:0,planned:1,committed:1};
 
@@ -79,7 +79,7 @@ function buildRepositoryFixture(root,{report={},mutate}={}){
   writeJson(path.join(scope,'files.json'),{schemaVersion:1,files:{
     'file-abc':{state:'valid',path:'files/file-abc.txt',sha256:sha256(attachment),bytes:Buffer.byteLength(attachment)},
   }});
-  writeFile(path.join(scope,'markdown','Ordinary.md'),'# Ordinary\n\n[document](../files/file-abc.txt)\n');
+  writeFile(path.join(scope,'markdown','Ordinary.md'),'# Ordinary\n');
   writeFile(path.join(scope,'INDEX.md'),'# ChatLiberate Export Index\n\n- [Ordinary](markdown/Ordinary.md) — 2023-11-14\n');
   const reportPath=path.join(repositoryRoot,'reports',`${report.runId??newReport().runId}.json`);
   writeJson(reportPath,newReport(report));
@@ -202,6 +202,53 @@ test('the verifier detects raw, attachment, markdown-link and workspace-overlap 
     fs.copyFileSync(path.join(scope,'INDEX.md'),path.join(team,'INDEX.md'));
   }});
   assert.throws(()=>verifyBackupState({root:overlapCase,expectedEmail:EMAIL}),/workspace/);
+});
+
+test('the verifier follows the bound account and tolerates unavailable and orphan attachments',async t=>{
+  const root=tempRoot(t);
+  buildRepositoryFixture(root,{mutate:({repositoryRoot,scope})=>{
+    // A previous binding may leave additional account directories behind.
+    writeJson(path.join(repositoryRoot,'accounts',accountKey('other@example.invalid'),'account.json'),{schemaVersion:1,email:'other@example.invalid'});
+    // Orphan entries are outside the verified set: never fatal, never required.
+    const state=JSON.parse(fs.readFileSync(path.join(scope,'files.json'),'utf8'));
+    state.files['orphan-unverified']={state:'unverified',path:'files/orphan-unverified.txt',sha256:null,bytes:null};
+    state.files['orphan-unavailable']={state:'unavailable',path:'files/orphan-unavailable.txt',sha256:null,bytes:null,error:'http-404'};
+    fs.writeFileSync(path.join(scope,'files.json'),JSON.stringify(state));
+  }});
+  const state=verifyBackupState({root,expectedEmail:EMAIL});
+  assert.equal(state.workspaces[0].fileCount,1);
+  assert.equal(state.workspaces[0].unavailableFiles,1);
+
+  // A referenced attachment that is permanently unavailable is allowed without
+  // bytes, and does not break verification of a complete report.
+  const unavailable=tempRoot(t);
+  buildRepositoryFixture(unavailable,{mutate:({scope})=>{
+    const state=JSON.parse(fs.readFileSync(path.join(scope,'files.json'),'utf8'));
+    state.files['file-abc']={state:'unavailable',path:'files/file-abc.txt',sha256:null,bytes:null,error:'http-410'};
+    fs.writeFileSync(path.join(scope,'files.json'),JSON.stringify(state));
+    fs.rmSync(path.join(scope,'files','file-abc.txt'));
+  }});
+  const verified=verifyBackupState({root:unavailable,expectedEmail:EMAIL});
+  assert.equal(verified.workspaces[0].fileCount,0);
+  assert.equal(verified.workspaces[0].unavailableFiles,1);
+
+  // A referenced attachment with no files.json entry at all is still a gap.
+  const missingEntry=tempRoot(t);
+  buildRepositoryFixture(missingEntry,{mutate:({scope})=>{
+    const state=JSON.parse(fs.readFileSync(path.join(scope,'files.json'),'utf8'));
+    delete state.files['file-abc'];
+    fs.writeFileSync(path.join(scope,'files.json'),JSON.stringify(state));
+  }});
+  assert.throws(()=>verifyBackupState({root:missingEntry,expectedEmail:EMAIL}),/has a files\.json entry/);
+
+  // A referenced entry that is still unverified cannot pass a complete report.
+  const unverified=tempRoot(t);
+  buildRepositoryFixture(unverified,{mutate:({scope})=>{
+    const state=JSON.parse(fs.readFileSync(path.join(scope,'files.json'),'utf8'));
+    state.files['file-abc']={...state.files['file-abc'],state:'unverified'};
+    fs.writeFileSync(path.join(scope,'files.json'),JSON.stringify(state));
+  }});
+  assert.throws(()=>verifyBackupState({root:unverified,expectedEmail:EMAIL}),/keeps no unverified attachment/);
 });
 
 test('a legacy runs fixture still verifies through the fallback reader',async t=>{

@@ -561,7 +561,8 @@ test('broken attachment references plan as attachment-repair without a detail re
   run(host, 'personal', [listing('with-file', { title: 'With file', updateTime: 1700000100 })], new Map([
     ['with-file', conversationWithAttachment('with-file', 'file-missing', { title: 'With file', update_time: 1700000100 })],
   ]));
-  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'partial');
+  assert.equal(fs.existsSync(path.join(root, 'latest-success.json')), false);
 
   const second = new BackupHost(root);
   begin(second);
@@ -599,4 +600,96 @@ test('the same conversation id in two workspaces fails the run', async t => {
   assert.equal(report.state, 'partial');
   assert.ok(report.errors.some(error => error.category === 'workspace-overlap'));
   assert.ok(report.scopes.every(scope => scope.indexComplete === true));
+});
+
+test('a stale detail response cannot replace a newer durable snapshot', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  run(host, 'personal', [listing('guarded', { title: 'Newest', updateTime: 1700000200 })], new Map([
+    ['guarded', conversation('guarded', { title: 'Newest', update_time: 1700000200 })],
+  ]));
+  assert.equal(host.handle({ op: 'run-finish' }).state, 'complete');
+  const rawBefore = fs.readFileSync(path.join(scopePath(root), 'conversations', 'guarded', 'raw.json'));
+  const metaBefore = readMeta(root, 'guarded');
+  const markdownBefore = fs.readFileSync(path.join(scopePath(root), ...metaBefore.markdown.path.split('/')));
+
+  // The cloud listing now serves an older update_time than the durable raw.
+  const second = new BackupHost(root);
+  begin(second);
+  page(second, 'personal', [listing('guarded', { title: 'Stale', updateTime: 1700000100 })], { done: true, complete: true });
+  const planned = planAll(second, 'personal');
+  assert.deepEqual(planned.items.map(item => [item.id, item.reason]), [['guarded', 'uncertain']]);
+  const sent = send(second, 'personal', conversation('guarded', { title: 'Stale', update_time: 1700000100 }));
+  const committed = second.handle({
+    op: 'conversation-commit', workspaceId: 'personal', id: 'guarded', summary: planned.items[0].summary, ...sent,
+  });
+  assert.equal(committed.ok, true);
+  assert.equal(committed.skipped, true);
+  assert.equal(committed.reason, 'stale-detail');
+  assert.equal(committed.item.id, 'guarded');
+
+  assert.deepEqual(fs.readFileSync(path.join(scopePath(root), 'conversations', 'guarded', 'raw.json')), rawBefore, 'newer raw survives');
+  const metaAfter = readMeta(root, 'guarded');
+  assert.deepEqual(metaAfter.snapshot, metaBefore.snapshot, 'newer snapshot survives');
+  assert.equal(metaAfter.updateTime, 1700000200, 'durable updateTime is not regressed');
+  assert.equal(metaAfter.title, 'Newest');
+  assert.deepEqual(fs.readFileSync(path.join(scopePath(root), ...metaBefore.markdown.path.split('/'))), markdownBefore, 'derived body survives');
+
+  const finished = finish(second, 'personal');
+  assert.equal(finished.state, 'complete', 'a stale detail response is accounted for, not uncommitted');
+  assert.equal(finished.counts.skipped, 1);
+  assert.equal(finished.counts.uncertain, 2, 'the uncertain plan item and the skipped stale commit are both counted');
+  assert.equal(finished.counts.updated, 0);
+  assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
+  assert.equal(fs.existsSync(path.join(root, 'latest-success.json')), true);
+});
+
+test('a permanently unavailable attachment is surfaced without blocking a complete run', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  page(host, 'personal', [listing('with-gone', { title: 'Gone', updateTime: 1700000100 })], { done: true, complete: true });
+  const planned = planAll(host, 'personal');
+  commit(host, 'personal', conversationWithAttachment('with-gone', 'file-gone', { title: 'Gone', update_time: 1700000100 }), planned.items[0].summary);
+
+  const unavailable = host.handle({ op: 'file-unavailable', workspaceId: 'personal', id: 'file-gone', reason: 'http-404' });
+  assert.equal(unavailable.ok, true);
+  assert.equal(unavailable.state, 'unavailable');
+  assert.equal(unavailable.file.state, 'unavailable');
+
+  const refs = host.handle({ op: 'conversation-refs', workspaceId: 'personal', id: 'with-gone' });
+  assert.deepEqual(refs.refs.map(ref => [ref.fileId, ref.state]), [['file-gone', 'unavailable']]);
+
+  const finished = finish(host, 'personal');
+  assert.equal(finished.state, 'complete', 'a permanent 404 is a durable fact, not a pending gap');
+  assert.equal(finished.counts.attachmentsUnavailable, 1);
+  const runFinish = host.handle({ op: 'run-finish' });
+  assert.equal(runFinish.state, 'complete');
+  assert.equal(fs.existsSync(path.join(root, 'latest-success.json')), true, 'unavailable attachment does not block latest-success');
+
+  const report = JSON.parse(fs.readFileSync(runFinish.reportPath, 'utf8'));
+  const scope = report.scopes.find(item => item.workspaceId === 'personal');
+  assert.equal(scope.attachmentsUnavailable, 1);
+  assert.equal(scope.state, 'complete');
+
+  // A later run with an unchanged index has nothing to plan: unavailable files
+  // are a reported fact, never a blocking broken reference.
+  const second = new BackupHost(root);
+  begin(second);
+  page(second, 'personal', [listing('with-gone', { title: 'Gone', updateTime: 1700000100 })], { done: true, complete: true });
+  assert.deepEqual(planAll(second, 'personal').items, []);
+  assert.equal(finish(second, 'personal').state, 'complete');
+  second.handle({ op: 'abort', reason: 'test cleanup' });
+});
+
+test('enroll is refused while a repository run is active', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  assert.throws(() => host.handle({ op: 'enroll', email: 'other@example.invalid', confirmEmail: 'other@example.invalid' }), /already running/i);
+  host.handle({ op: 'abort', reason: 'test cleanup' });
 });
