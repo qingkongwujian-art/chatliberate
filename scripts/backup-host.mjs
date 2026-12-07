@@ -596,7 +596,12 @@ export class BackupHost {
       // incomplete index does not invalidate the listings it did return: the
       // old index-completeness gate falsely marked whole runs as raced.
       const hasSummary = summary.updateTime !== null || summary.title !== null;
-      const agreed = rawUpdate !== null && rawUpdate === summary.updateTime && rawTitle === (summary.title ?? null);
+      // Project listings omit update_time entirely. Their detail is still
+      // trustworthy when the title agrees; only a differing timestamp means a
+      // list/detail race.
+      const agreed = rawUpdate !== null
+        && (summary.updateTime === null || rawUpdate === summary.updateTime)
+        && rawTitle === (summary.title ?? null);
       // Clients that never published any listing keep the default pending state.
       const freshness = hasSummary
         ? (agreed ? { trusted: true, reason: 'index-verified' } : { trusted: false, reason: 'listing-race' })

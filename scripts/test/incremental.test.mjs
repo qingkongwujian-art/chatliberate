@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { BackupHost } from '../backup-host.mjs';
-import { accountKey } from '../backup-repository.mjs';
+import { accountKey, listingHash } from '../backup-repository.mjs';
 
 // Ticket 04: incremental index reconciliation. Every test drives the real host
 // protocol (index-page / plan / conversation-commit / workspace-finish /
@@ -811,4 +811,50 @@ test('status reports current/total from the workspace index on the first and a f
   assert.equal(secondFinish.counts.requests.detail, 0);
   assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
   assert.deepEqual([readStatus().current, readStatus().total], [93, 93], 'the skipped run reports 93/93');
+});
+
+test('project listings without timestamps stay trusted and annotation-only changes still refresh', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  begin(host);
+  const firstItems = [
+    listing('normal', { title: 'Normal', updateTime: 1700000100 }),
+    listing('projected', { title: 'Projected', updateTime: null, projectId: 'g-1', projectName: 'Project One' }),
+  ];
+  page(host, 'personal', firstItems, { done: true, complete: true });
+  const firstPlan = planAll(host, 'personal');
+  assert.deepEqual(firstPlan.items.map(item => item.id).sort(), ['normal', 'projected']);
+  for (const item of firstPlan.items) commit(host, 'personal', conversation(item.id, { title: item.summary.title, ...(item.summary.updateTime === null ? {} : { update_time: item.summary.updateTime }) }), item.summary);
+  assert.equal(readMeta(root, 'projected').freshness.trusted, true, 'a project detail with no listing time is trusted');
+  assert.equal(finish(host, 'personal').state, 'complete');
+  host.handle({ op: 'run-finish' });
+
+  // Reproduce an older build: a project listing's missing clock was filled
+  // with the raw detail time, so the next project page looked changed.
+  const projectMetaFile = path.join(scopePath(root), 'conversations', 'projected', 'meta.json');
+  const stale = JSON.parse(fs.readFileSync(projectMetaFile, 'utf8'));
+  stale.listing.updateTime = stale.updateTime;
+  stale.listing.hash = listingHash(stale.listing);
+  stale.freshness = { trusted: false, reason: 'listing-changed' };
+  fs.writeFileSync(projectMetaFile, JSON.stringify(stale));
+
+  const second = new BackupHost(root);
+  begin(second);
+  page(second, 'personal', firstItems, { done: true, complete: true });
+  const secondPlan = planAll(second, 'personal');
+  assert.deepEqual(secondPlan.items, [], 'the project conversation must not be re-downloaded');
+  const secondFinish = finish(second, 'personal');
+  assert.equal(secondFinish.counts.requests.detail, 0);
+  assert.equal(second.handle({ op: 'run-finish' }).state, 'complete');
+
+  const third = new BackupHost(root);
+  begin(third);
+  const archivedItems = [
+    listing('normal', { title: 'Normal', updateTime: 1700000100 }),
+    listing('projected', { title: 'Projected', updateTime: null, projectId: 'g-1', projectName: 'Project One', archived: true }),
+  ];
+  page(third, 'personal', archivedItems, { done: true, complete: true });
+  const thirdPlan = planAll(third, 'personal');
+  assert.deepEqual(thirdPlan.items.map(item => [item.id, item.reason]), [['projected', 'changed']], 'archive changes are real work, not a timestamp repair');
 });

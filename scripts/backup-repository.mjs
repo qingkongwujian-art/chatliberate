@@ -629,31 +629,51 @@ export class BackupRepository {
     if (snapshot.valid !== true || !pairValid) return { reason: 'local-snapshot-missing' };
     const storedUpdate = typeof meta.updateTime === 'number' ? meta.updateTime : null;
     const incomingUpdate = typeof listing.updateTime === 'number' ? listing.updateTime : null;
-    if (storedUpdate === null || incomingUpdate === null || incomingUpdate < storedUpdate) return { reason: 'uncertain' };
+    // Project conversation listings carry no timestamp; their raw detail still
+    // has an authoritative update_time. A missing listing time is therefore not
+    // uncertainty when title/project/hash agree.
+    if (storedUpdate === null || (incomingUpdate !== null && incomingUpdate < storedUpdate)) return { reason: 'uncertain' };
     // Older builds wrote `listing-race` whenever any index page was missing,
     // even though the fetched detail matched its own listing, so whole runs were
     // re-downloaded forever. Repair that persisted falsehood once, and only
     // when the durable listing is self-consistent AND both the incoming listing
     // and the raw detail agree with it. Real facts stay untouched: imported
-    // snapshots (`legacy-partial`/`legacy-zip`), `cloud-missing` and
-    // `listing-changed` are never promoted here.
+    // snapshots (`legacy-partial`/`legacy-zip`), `cloud-missing` and a real
+    // `listing-changed` with its own timestamp are never promoted here.
     let repaired = false;
-    if (meta.freshness?.trusted !== true && meta.freshness?.reason === 'listing-race') {
+    const promotable = meta.freshness?.reason === 'listing-race'
+      || (meta.freshness?.reason === 'listing-changed' && incomingUpdate === null);
+    if (meta.freshness?.trusted !== true && promotable) {
       const stored = meta.listing ?? {};
       const storedHash = typeof stored.hash === 'string' ? stored.hash : null;
       const rawUpdate = typeof pair?.raw?.update_time === 'number' ? pair.raw.update_time : null;
       const rawTitle = typeof pair?.raw?.title === 'string' ? pair.raw.title : null;
+      // Project listings have no updateTime; the raw detail is the only clock.
+      // Otherwise listing, meta and raw must all agree on the same timestamp.
+      const timesAgree = incomingUpdate === null
+        ? rawUpdate !== null && (stored.updateTime === null || rawUpdate === stored.updateTime)
+        : (meta.updateTime === stored.updateTime && rawUpdate === stored.updateTime);
+      // The raw body is the authority for archive/project annotations; without
+      // this an archive or project move would be "repaired" into a skip.
+      const rawArchived = pair?.raw?.is_archived === true;
+      const rawProject = pair?.raw?._projectId ?? pair?.raw?.gizmo_id ?? null;
+      const annotationsAgree = (stored.archived !== true || rawArchived === true)
+        && (stored.projectId === null || rawProject === null || rawProject === stored.projectId);
       const verified = storedHash !== null
         && storedHash === listingHash(stored)
-        && storedHash === listingHash(listing)
-        && typeof stored.updateTime === 'number'
-        && meta.updateTime === stored.updateTime
+        && (incomingUpdate === null || storedHash === listingHash(listing))
+        && timesAgree
+        && annotationsAgree
         && (meta.title ?? null) === (stored.title ?? null)
-        && rawUpdate === stored.updateTime
         && rawTitle === (stored.title ?? null);
       if (verified) {
         const freshness = { trusted: true, reason: 'verified-repaired' };
-        atomicWriteJson(metaFile, { ...meta, freshness, updatedAt: new Date().toISOString() });
+        // Older commits filled a project listing's missing clock with the raw
+        // detail time; normalize it back to the listing's own value so the next
+        // identical project page hashes the same.
+        const listingValue = { ...stored, updateTime: incomingUpdate, hash: listingHash(listing), seenAt: stored.seenAt ?? new Date().toISOString() };
+        atomicWriteJson(metaFile, { ...meta, listing: listingValue, freshness, updatedAt: new Date().toISOString() });
+        meta.listing = listingValue;
         meta.freshness = freshness;
         repaired = true;
       }
@@ -662,7 +682,7 @@ export class BackupRepository {
       return { reason: meta.freshness?.reason === 'listing-changed' ? 'changed' : 'uncertain' };
     }
     const hash = listingHash(listing);
-    if (incomingUpdate !== storedUpdate || hash !== (meta.listing?.hash ?? null)) return { reason: 'changed' };
+    if ((incomingUpdate !== null && incomingUpdate !== storedUpdate) || hash !== (meta.listing?.hash ?? null)) return { reason: 'changed' };
     const states = this.attachmentStates(scope, id, files).fileIds;
     const broken = [...new Set([...states.missing, ...states.failed, ...states.corrupt, ...states.unverified])];
     if (broken.length) return { reason: 'attachment-repair', fileIds: broken, repaired };
@@ -953,8 +973,15 @@ export class BackupRepository {
     }
 
     const summaryValue = summary && typeof summary === 'object' ? summary : {};
+    // An explicit null updateTime means the listing source (project page) has no
+    // timestamp; it must not be replaced by the raw detail clock, or the next
+    // identical project listing hashes differently and is re-downloaded.
+    const summaryHasUpdate = Object.prototype.hasOwnProperty.call(summaryValue, 'updateTime')
+      || Object.prototype.hasOwnProperty.call(summaryValue, 'update_time');
     const listing = {
-      updateTime: summaryValue.updateTime ?? summaryValue.update_time ?? conversation.update_time ?? null,
+      updateTime: summaryHasUpdate
+        ? (summaryValue.updateTime ?? summaryValue.update_time ?? null)
+        : (conversation.update_time ?? null),
       title: summaryValue.title ?? conversation.title ?? null,
       archived: summaryValue.archived === true,
       projectId: summaryValue.projectId ?? summaryValue.project_id ?? null,
