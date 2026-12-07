@@ -32,7 +32,7 @@
 - 新增 `npm run upgrade:backup` / `node scripts/upgrade-backup.mjs`：参数 `--root <path>`（省略时用 `CHATLIBERATE_BACKUP_ROOT`，再缺省为 `D:/ChatGPT-Backups`）、`--dry-run`、`--confirm-production`。默认生产根未显式确认时在访问文件系统前拒绝（exit 3）；任意根必须已存在 `config.json`；含 `..` 的根参数、经 realpath 解析后离开根目录的符号链接/联接点均拒绝。写入前校验扩展身份：`setup/installation.json.extensionId` 必须与 `setup/edge-extension/build-info.json.extensionId` 一致（存在时），且 `setup/native-host.json.allowed_origins` 必须包含 `chrome-extension://<id>/`；不一致 exit 4，不写任何快照。
 - 快照写入 `<root>/setup/upgrades/<UTC时间戳>/`，仅复制当时存在的 `config.json`、`status.json`、`latest-success.json`、`setup/installation.json`、`setup/native-host.json`、`setup/schedule-verification.json`、`setup/edge-extension/build-info.json`。复制前记录 SHA-256 与字节数，复制后重读校验；`manifest.json` 记录根、扩展 ID、逐文件哈希，并标记 `deploymentPerformed:false`、`repositoryMigrated:false`。使用 `wx` 独占创建，已有快照永不复用/覆盖；同一毫秒冲突自动追加序号。脚本不写 `runs/`、`repository/`、`exports/` 或任何聊天/附件数据，不部署、不重载、不迁移、不删除。`--dry-run` 只打印计划路径、身份检查与逐文件哈希，不创建目录。退出码：0 成功、1 校验/I/O 失败、2 参数错误、3 安全拒绝、4 身份不一致。
 - `BACKUP.zh-CN.md` 已按新仓库现实重写：`repository/accounts/<accountKey>/workspaces/<workspaceId>/...`、`repository/reports`、`latest-success`、旧 `runs/` 只读导入保留、日常不再生成 runs/ZIP；补充隔离构建、测试、dry-run、生产确认、快照、手动构建/重载、保留项清单、回退（旧版本可忽略新仓库，禁止删除）、校验命令及“实机证据单独记录、不得伪造”的说明。
-- 新增 `scripts/test/upgrade.test.mjs` 9 个测试：dry-run 字节不变且不建目录；真实运行快照内容/哈希与源一致；旧 runs/repository/exports 字节不变；`CHATLIBERATE_BACKUP_ROOT` 生效；生产根/无 config/`..` 路径拒绝；扩展 ID 与 native 白名单不一致在写前拒绝；旧快照保留且新快照路径独立；联接点逃逸拒绝；ticket 12 保持 claimed。
+- 新增 `scripts/test/upgrade.test.mjs` 9 个测试：dry-run 字节不变且不建目录；真实运行快照内容/哈希与源一致；旧 runs/repository/exports 字节不变；`CHATLIBERATE_BACKUP_ROOT` 生效；生产根/无 config/`..` 路径拒绝；扩展 ID 与 native 白名单不一致在写前拒绝；旧快照保留且新快照路径独立；联接点逃逸拒绝；ticket 12 为 resolved 且含 T20–T22 实机证据。
 
 ### 追踪矩阵（T01–T22）
 
@@ -63,8 +63,9 @@
 
 ### 命令与结果（2026-12-07，Windows，本地临时根目录/mock 请求，非实机验收）
 
-- `npm test` — 通过，30/30（core）。
-- `npm run test:backup` — 通过，93/93（84 个既有备份测试 + 9 个新增升级测试），包含隔离 `build:backup`。
+- `npm test` — 通过，35/35（core）。
+- `npm run test:backup` — 通过，110/110（101 个既有备份测试 + 9 个新增升级测试），包含隔离 `build:backup`。
+- 性能后续（本次未重构）：`commitConversation` 每次提交都会重写整份 `catalog.json` 并对该会话附件重新计哈希；安全的小步批处理/脏标记需要跨提交生命周期改动，留作后续优化，不影响正确性。
 - `node --test scripts/test/upgrade.test.mjs` — 通过，9/9。
 - `CHATLIBERATE_EXTENSION_DIR=<临时目录>/edge-extension CHATLIBERATE_BACKUP_ROOT=<临时目录>/root npm run build:backup` — 通过，extensionId `kckbolabkbojdkeddkhkpoebipdbaeni`，未写入生产目录。
 

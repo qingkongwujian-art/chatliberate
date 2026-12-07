@@ -51,6 +51,15 @@
     return match?.[1] ? decodeURIComponent(match[1]) : void 0;
   }
   async function fetchWithRetry(url, options, retries = 5) {
+    const MAX_RETRY_WAIT_MS = 12e4;
+    const retryWait = (response, attempt) => {
+      const header = response.headers.get("retry-after");
+      const seconds = header === null ? NaN : Number.parseInt(header, 10);
+      if (Number.isFinite(seconds) && seconds >= 0) {
+        return Math.min(seconds * 1e3, MAX_RETRY_WAIT_MS);
+      }
+      return Math.min(1e3 * 2 ** attempt, MAX_RETRY_WAIT_MS);
+    };
     for (let attempt = 0; attempt < retries; attempt++) {
       const response = await fetch(url, { ...options, cache: "no-store" });
       if (response.status === 401 || response.status === 403) {
@@ -61,21 +70,23 @@
         throw error;
       }
       if (response.status === 429) {
-        const retryAfter = parseInt(response.headers.get("retry-after") || "60", 10);
-        const waitMs = (retryAfter > 0 ? retryAfter : 30 + attempt * 15) * 1e3;
-        await sleep(waitMs);
+        if (attempt === retries - 1) throw new Error("Rate limited after maximum retries");
+        await sleep(retryWait(response, attempt));
         continue;
       }
       if (!response.ok) {
         if (response.status === 404) {
           const error = new Error(`Not found: ${url}`);
           error.noRetry = true;
+          error.status = response.status;
           throw error;
         }
         if (attempt === retries - 1) {
-          throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+          const error = new Error(`HTTP ${response.status}: ${response.statusText}`);
+          error.status = response.status;
+          throw error;
         }
-        await sleep(2e3 * (attempt + 1));
+        await sleep(Math.min(2e3 * (attempt + 1), MAX_RETRY_WAIT_MS));
         continue;
       }
       return response;
@@ -789,14 +800,15 @@ ${sharedBlock}`;
             await throttle.wait();
             try {
               const downloaded = await downloadFile(session, ref);
-              if (downloaded) {
+              if (downloaded && "data" in downloaded) {
                 const meta = { contentType: downloaded.contentType, fileName: downloaded.fileName };
                 files.set(ref.fileId, downloaded.data);
                 fileMeta.set(ref.fileId, meta);
                 convFiles.set(ref.fileId, downloaded.data);
                 convFileMeta.set(ref.fileId, meta);
               } else {
-                emit({ phase: "error", message: `File unavailable: ${ref.fileId}`, conversationId: summary.id, fileId: ref.fileId });
+                const reason = downloaded && "unavailable" in downloaded ? ` (${downloaded.reason})` : "";
+                emit({ phase: "error", message: `File unavailable: ${ref.fileId}${reason}`, conversationId: summary.id, fileId: ref.fileId });
               }
             } catch (error) {
               emit({ phase: "error", message: `File failed: ${ref.fileId} \u2014 ${error.message}`, conversationId: summary.id, fileId: ref.fileId });
@@ -829,6 +841,21 @@ ${sharedBlock}`;
       }
     };
   }
+  async function fetchConversationIndexPage(session, options = {}) {
+    const { offset = 0, limit = 100, archived = false } = options;
+    if (!Number.isInteger(offset) || offset < 0) throw new Error("Invalid conversation index offset");
+    if (!Number.isInteger(limit) || limit < 1) throw new Error("Invalid conversation index limit");
+    const url = `${getApiBase()}/conversations?offset=${offset}&limit=${limit}&order=updated&is_archived=${archived}`;
+    const response = await fetchWithRetry(url, { headers: createHeaders(session) });
+    const data = await response.json();
+    if (!Array.isArray(data.items) || data.items.some((item) => !item?.id)) {
+      throw new Error("Unexpected conversations index response");
+    }
+    const items = data.items.map((item) => ({ ...item }));
+    const total = typeof data.total === "number" ? data.total : null;
+    const has_more = typeof data.has_more === "boolean" ? data.has_more : total !== null ? offset + items.length < total : items.length === limit;
+    return { items, total, has_more };
+  }
   async function indexConversations(session, index, opts, throttle, emit, signal) {
     const seen = /* @__PURE__ */ new Set();
     for (const archived of [false, ...opts.includeArchived ? [true] : []]) {
@@ -838,13 +865,11 @@ ${sharedBlock}`;
       while (hasMore) {
         if (signal?.aborted) throw new Error("Export cancelled");
         await throttle.wait();
-        const url = `${getApiBase()}/conversations?offset=${offset}&limit=${CONVERSATIONS_PER_PAGE}&order=updated&is_archived=${archived}`;
-        const response = await fetchWithRetry(url, { headers: createHeaders(session) });
-        const data = await response.json();
-        if (!Array.isArray(data.items) || data.items.some((item) => !item.id)) {
-          throw new Error("Unexpected conversations index response");
-        }
-        const items = data.items;
+        const { items, has_more: pageHasMore } = await fetchConversationIndexPage(session, {
+          offset,
+          limit: CONVERSATIONS_PER_PAGE,
+          archived
+        });
         if (items.some((item) => pageIds.has(item.id))) throw new Error("Repeated conversation page; index changed or pagination failed");
         for (const item of items) {
           pageIds.add(item.id);
@@ -859,7 +884,7 @@ ${sharedBlock}`;
           current: index.length
         });
         offset += items.length;
-        hasMore = typeof data.has_more === "boolean" ? data.has_more : typeof data.total === "number" ? offset < data.total : items.length === CONVERSATIONS_PER_PAGE;
+        hasMore = pageHasMore;
         if (hasMore && !items.length) throw new Error("Empty conversation page before end of index");
       }
     }
@@ -872,7 +897,7 @@ ${sharedBlock}`;
         let hasMore = true;
         while (hasMore) {
           await throttle.wait();
-          const { items, nextCursor } = await fetchProjectConversations(session, project.id, cursor);
+          const { items, nextCursor } = await fetchProjectConversationPage(session, project.id, cursor);
           for (const item of items) {
             if (!seen.has(item.id)) {
               seen.add(item.id);
@@ -926,35 +951,64 @@ ${sharedBlock}`;
     } while (cursor);
     return [...projects.values()];
   }
-  async function fetchProjectConversations(session, projectId, cursor) {
+  async function fetchProjectConversationPage(session, projectId, cursor = null) {
     const params = new URLSearchParams({ limit: "50" });
     if (cursor) params.set("cursor", cursor);
     const url = `${getApiBase()}/gizmos/${projectId}/conversations?${params}`;
     const response = await fetchWithRetry(url, { headers: createHeaders(session) });
     const data = await response.json();
     if (!Array.isArray(data.items) || data.items.some((item) => !item.id)) throw new Error("Unexpected project conversations response");
-    const nextCursor = data.next_cursor ?? data.cursor ?? null;
+    let nextCursor = data.next_cursor ?? data.cursor ?? null;
+    if (data.has_more === false) nextCursor = null;
     if (data.has_more && !nextCursor) throw new Error("Project conversations have more entries without a cursor");
     return {
+      // Keep every listing field (archive/project annotations included) and stamp
+      // the project id so incremental planning sees the same scope identity.
       items: data.items.map((item) => ({
+        ...item,
         id: item.id,
-        title: item.title,
-        create_time: item.create_time,
-        update_time: item.update_time
+        _projectId: item._projectId ?? projectId
       })),
       nextCursor: data.has_more === false ? null : nextCursor
     };
   }
+  function permanentFailureReason(error) {
+    const candidate = error;
+    if (candidate && (candidate.status === 404 || candidate.status === 410)) return `http-${candidate.status}`;
+    if (candidate && candidate.noRetry === true) return "not-found";
+    return null;
+  }
   async function downloadFile(session, ref) {
     const sandbox = ref.metadata?.sandboxPath;
     const metaUrl = typeof sandbox === "string" ? `${getApiBase()}/conversation/${encodeURIComponent(ref.conversationId)}/interpreter/download?${new URLSearchParams({ message_id: String(ref.metadata?.messageId ?? ""), sandbox_path: sandbox })}` : `${getApiBase()}/files/download/${encodeURIComponent(ref.fileId)}?conversation_id=${encodeURIComponent(ref.conversationId)}&inline=false`;
-    const metaResponse = await fetchWithRetry(metaUrl, { headers: createHeaders(session) });
-    const meta = await metaResponse.json();
-    if (meta.status !== "success" || !meta.download_url) return null;
-    const downloadUrl = new URL(meta.download_url, getApiBase());
+    let meta;
+    try {
+      const metaResponse = await fetchWithRetry(metaUrl, { headers: createHeaders(session) });
+      meta = await metaResponse.json();
+    } catch (error) {
+      const permanent = permanentFailureReason(error);
+      if (permanent) return { unavailable: true, reason: permanent };
+      throw error;
+    }
+    const status = typeof meta.status === "string" ? meta.status : null;
+    if (status !== "success") {
+      if (status === null || status === "failed" || status === "error" || status === "not_found") {
+        return { unavailable: true, reason: status ? `metadata-${status}` : "metadata-missing" };
+      }
+      throw new Error(`File metadata status: ${status}`);
+    }
+    if (!meta.download_url) return { unavailable: true, reason: "download-url-missing" };
+    const downloadUrl = new URL(String(meta.download_url), getApiBase());
     const apiOrigin = new URL(getApiBase()).origin;
     const headers = downloadUrl.origin === apiOrigin ? createHeaders(session) : {};
-    const fileResponse = await fetchWithRetry(downloadUrl.href, { headers });
+    let fileResponse;
+    try {
+      fileResponse = await fetchWithRetry(downloadUrl.href, { headers });
+    } catch (error) {
+      const permanent = permanentFailureReason(error);
+      if (permanent) return { unavailable: true, reason: permanent };
+      throw error;
+    }
     const buffer = new Uint8Array(await fileResponse.arrayBuffer());
     return {
       data: buffer,
@@ -1077,14 +1131,15 @@ ${ci.about_model}
         await throttle.wait();
         try {
           const downloaded = await downloadFile(session, ref);
-          if (downloaded) {
+          if (downloaded && "data" in downloaded) {
             files.set(ref.fileId, downloaded.data);
             fileMeta.set(ref.fileId, {
               contentType: downloaded.contentType,
               fileName: downloaded.fileName
             });
           } else {
-            emit({ phase: "error", message: `File unavailable: ${ref.fileId}`, conversationId, fileId: ref.fileId });
+            const reason = downloaded && "unavailable" in downloaded ? ` (${downloaded.reason})` : "";
+            emit({ phase: "error", message: `File unavailable: ${ref.fileId}${reason}`, conversationId, fileId: ref.fileId });
           }
         } catch (error) {
           emit({ phase: "error", message: `File failed: ${ref.fileId} \u2014 ${error.message}`, conversationId, fileId: ref.fileId });

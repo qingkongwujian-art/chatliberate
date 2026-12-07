@@ -42,6 +42,3 @@ export function normalizeConversationSummary(
       textOrNull(value.projectName) ?? textOrNull(value.project_name) ?? textOrNull(value._projectName),
   };
 }
-
-/** Stable alias used by the incremental protocol docs. */
-export const conversationIndexKey = normalizeConversationSummary;

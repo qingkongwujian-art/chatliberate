@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { extractFileReferences, countBranches, toMarkdownExportLayout, toOpenAIExportFormat } from '../packages/core/dist/index.js';
 import { BackupRepository, SCHEMA_VERSION, mergeListing, normalizeListing } from './backup-repository.mjs';
+import { fileExtension, safeJoin, segment } from './backup-shared.mjs';
 
 import {scheduleTimes,dueSlot} from '../apps/backup-extension/schedule.js';
 
@@ -49,23 +50,9 @@ function writeJson(file, value) {
   fs.writeFileSync(temp, JSON.stringify(value, null, 2));
   fs.renameSync(temp, file);
 }
-function segment(value) {
-  if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(value)) throw new Error('Unsafe or missing identifier');
-  return value;
-}
 function sleepSync(ms) {
   try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
   catch { const end = Date.now() + ms; while (Date.now() < end) { /* spin */ } }
-}
-function safeJoin(base, ...parts) {
-  const target = path.resolve(base, ...parts);
-  if (!target.startsWith(path.resolve(base) + path.sep)) throw new Error('Unsafe repository path');
-  return target;
-}
-function fileExtension(meta = {}) {
-  const ext = meta.fileName ? path.extname(meta.fileName) : '';
-  if (/^\.[a-zA-Z0-9]{1,16}$/.test(ext)) return ext;
-  return ({ 'image/jpeg': '.jpeg', 'image/jpg': '.jpeg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[meta.contentType?.split(';')[0].trim()] || '';
 }
 export class BackupHost {
   constructor(root = ROOT, { repositoryFaults } = {}) {
@@ -582,6 +569,10 @@ export class BackupHost {
       const part = safeJoin(ws.scope.dir, 'conversations', id, '.raw.part');
       if (!fs.existsSync(part)) throw new Error('Transfer is incomplete');
       const buffer = fs.readFileSync(part);
+      // A completed transfer means the detail request was actually sent. Count
+      // it even when parsing, hashing or the commit fails: report counters must
+      // equal the HTTP calls, not only the successes.
+      ws.stats.requests.detail += 1;
       // The listing is the merged index view when the conversation was indexed;
       // freshness is only granted when the fetched raw agrees with it.
       const listing = normalizeListing({ ...(m.summary ?? {}), id });
@@ -617,7 +608,6 @@ export class BackupHost {
         // The id is accounted for either way: a stale detail response must not
         // make workspace-finish report an uncommitted conversation.
         ws.committed.add(id);
-        ws.stats.requests.detail += 1;
         if (result.skipped === true) {
           ws.stats.skipped += 1;
           ws.stats.uncertain += 1;
@@ -751,6 +741,12 @@ export class BackupHost {
       const overlaps = [...owners.entries()].filter(([, ids]) => new Set(ids).size > 1).map(([id]) => id);
       const sharedErrors = [...run.sharedErrors];
       if (overlaps.length) sharedErrors.push({ category: 'workspace-overlap', message: `${overlaps.length} conversation ids appear in more than one workspace` });
+      // Force-current scope resolution failed, but every workspace already
+      // finished. A run-level error keeps the report honest and partial while
+      // the completed work stays durable.
+      if (typeof m.forceCurrentError === 'string' && m.forceCurrentError.trim()) {
+        sharedErrors.push({ category: 'force-current', message: sanitizeMessage(m.forceCurrentError) });
+      }
       const scopes = this.scopeReports(run);
       // The durable totals are the same on a first and a fully skipped run.
       const totals = this.repoTotals(run);
