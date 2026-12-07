@@ -1,0 +1,341 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { zipSync, strToU8 } from 'fflate';
+import { BackupHost } from '../backup-host.mjs';
+import { accountKey } from '../backup-repository.mjs';
+
+const EMAIL = 'fixture@example.invalid';
+const CHUNK = 96 * 1024;
+
+function conversation(id, extra = {}) {
+  return {
+    conversation_id: id,
+    title: id,
+    create_time: 1700000000,
+    update_time: 1700000001,
+    current_node: 'a',
+    mapping: {
+      root: { id: 'root', parent: null, children: ['a'], message: null },
+      a: { id: 'a', parent: 'root', children: [], message: { author: { role: 'assistant' }, content: { content_type: 'text', parts: ['ANSWER'] } } },
+    },
+    ...extra,
+  };
+}
+
+function withAttachments(payload, fileIds) {
+  payload.mapping.a.message.metadata = { attachments: fileIds.map(id => ({ id })) };
+  return payload;
+}
+
+const digest = (data) => createHash('sha256').update(data).digest('hex');
+
+function tempRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chatliberate-import-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+function enroll(host) {
+  host.handle({ op: 'enroll', email: EMAIL, confirmEmail: EMAIL });
+}
+
+function scopeDir(root, workspaceId = 'personal') {
+  return path.join(root, 'repository', 'accounts', accountKey(EMAIL), 'workspaces', workspaceId);
+}
+
+// Hash every regular file in a tree so tests can prove imported sources were
+// read-only. Symlinks are never followed.
+function treeHash(base) {
+  const hash = createHash('sha256');
+  const walk = (dir, relative) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const childRelative = relative ? `${relative}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full, childRelative); continue; }
+      if (!entry.isFile()) continue;
+      const data = fs.readFileSync(full);
+      hash.update(`${childRelative}\0${data.length}\0`);
+      hash.update(data);
+    }
+  };
+  walk(base, '');
+  return hash.digest('hex');
+}
+
+function writeConversation(host, workspaceId, payload) {
+  const bytes = Buffer.from(JSON.stringify(payload));
+  const id = payload.conversation_id;
+  for (let offset = 0; offset < bytes.length || offset === 0; offset += CHUNK) {
+    const chunk = bytes.subarray(offset, offset + CHUNK);
+    host.handle({ op: 'chunk', workspaceId, kind: 'conversation', id, data: chunk.toString('base64'), offset, last: offset + CHUNK >= bytes.length });
+  }
+  return { sha256: digest(bytes), bytes: bytes.length };
+}
+
+function writeRun(root, {
+  runId,
+  email = EMAIL,
+  state = 'complete',
+  workspaceId = 'personal',
+  conversations = [],
+  files = [],
+  orphans = [],
+  verificationState = 'complete',
+  indexTitles = {},
+  // When false the index is left out of the run entirely.
+  withIndex = true,
+} = {}) {
+  const runDir = path.join(root, 'runs', runId);
+  const wsDir = path.join(runDir, workspaceId);
+  fs.mkdirSync(path.join(wsDir, 'raw'), { recursive: true });
+  fs.mkdirSync(path.join(wsDir, 'files'), { recursive: true });
+  const fileEntries = {};
+  for (const file of files) {
+    fs.writeFileSync(path.join(wsDir, 'files', file.name), file.data);
+    fileEntries[file.id] = { path: `files/${file.name}`, bytes: file.data.length, sha256: digest(file.data) };
+  }
+  for (const orphan of orphans) fs.writeFileSync(path.join(wsDir, 'files', orphan.name), orphan.data);
+  const index = [];
+  for (const entry of conversations) {
+    fs.writeFileSync(path.join(wsDir, 'raw', `${entry.id}.json`), JSON.stringify(entry.payload));
+    if (withIndex) index.push({ id: entry.id, title: indexTitles[entry.id] ?? entry.payload.title, update_time: entry.payload.update_time });
+  }
+  if (withIndex) fs.writeFileSync(path.join(wsDir, 'conversation-index.json'), JSON.stringify(index));
+  fs.writeFileSync(path.join(wsDir, 'verification.json'), JSON.stringify({
+    state: verificationState,
+    files: fileEntries,
+    missingFiles: [],
+    conversationCount: conversations.length,
+  }));
+  fs.writeFileSync(path.join(runDir, 'manifest.json'), JSON.stringify({
+    state,
+    email,
+    accounts: [{ id: workspaceId, name: 'Personal' }],
+    workspaces: [{ id: workspaceId }],
+    startedAt: '2024-01-01T00:00:00.000Z',
+    finishedAt: '2024-01-01T00:01:00.000Z',
+  }));
+  return runDir;
+}
+
+function readJsonFile(file) {
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+test('complete legacy run imports raw, verified attachment and trusted freshness without touching sources', async t => {
+  const root = tempRoot(t);
+  const payload = withAttachments(conversation('conv-a', { title: 'Conversation A', update_time: 1700001000 }), ['file-a']);
+  const runDir = writeRun(root, {
+    runId: 'run-1',
+    conversations: [{ id: 'conv-a', payload }],
+    files: [{ id: 'file-a', name: 'file-a.txt', data: Buffer.from('attachment-a') }],
+    orphans: [{ name: 'file-orphan.bin', data: Buffer.from('orphan-bytes') }],
+  });
+  const sourceBefore = treeHash(runDir);
+  const host = new BackupHost(root);
+  enroll(host);
+
+  const result = host.handle({ op: 'repo-import', email: EMAIL });
+  assert.equal(result.imported, 1);
+  assert.equal(result.skipped, 0);
+  assert.deepEqual(result.quarantine, []);
+
+  const conversations = path.join(scopeDir(root), 'conversations', 'conv-a');
+  assert.equal(fs.existsSync(path.join(conversations, 'raw.json')), true);
+  assert.equal(fs.existsSync(path.join(conversations, 'meta.json')), true);
+  const meta = readJsonFile(path.join(conversations, 'meta.json'));
+  assert.equal(meta.snapshot.valid, true);
+  assert.equal(meta.freshness.trusted, true);
+  assert.equal(meta.importedFrom.kind, 'run');
+  assert.equal(meta.importedFrom.source, 'runs/run-1');
+  assert.equal(meta.listing.updateTime, 1700001000);
+  assert.equal(meta.listing.title, 'Conversation A');
+  assert.equal(meta.cloudMissing, null);
+
+  const inventory = host.handle({ op: 'inventory', email: EMAIL, workspaceId: 'personal' });
+  assert.equal(inventory.items.length, 1);
+  assert.equal(inventory.items[0].attachments.valid, 1);
+  assert.equal(inventory.items[0].freshnessTrusted, true);
+
+  assert.equal(fs.existsSync(path.join(runDir, 'personal', 'files', 'file-orphan.bin')), true, 'orphan source file must remain');
+  assert.equal(treeHash(runDir), sourceBefore, 'source hashes must not change');
+
+  const ledgerFile = path.join(root, 'repository', 'imports', 'ledger.json');
+  const ledgerBefore = readJsonFile(ledgerFile);
+  assert.equal(ledgerBefore.sources['runs/run-1'].status, 'complete');
+
+  // A second import must be a deterministic no-op: no duplicate entries and no
+  // source mutation.
+  const second = host.handle({ op: 'repo-import', email: EMAIL });
+  assert.equal(second.imported, 0);
+  assert.equal(second.skipped, 1);
+  assert.equal(fs.readdirSync(path.join(scopeDir(root), 'conversations')).length, 1);
+  const ledgerAfter = readJsonFile(ledgerFile);
+  assert.equal(ledgerAfter.sources['runs/run-1'].fingerprint, ledgerBefore.sources['runs/run-1'].fingerprint);
+  assert.equal(ledgerAfter.sources['runs/run-1'].status, 'complete');
+  assert.equal(treeHash(runDir), sourceBefore);
+  assert.equal(new BackupHost(root).handle({ op: 'inventory', email: EMAIL, workspaceId: 'personal' }).items.length, 1);
+});
+
+test('newest valid version wins, partial imports are untrusted and unknown identity is quarantined', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+
+  // Seed a newer, valid repository snapshot through the normal host flow.
+  host.handle({ op: 'repo-begin', email: EMAIL, accounts: [{ id: 'personal' }] });
+  const newer = conversation('conflict', { title: 'Newer Title', update_time: 1700002000 });
+  host.handle({ op: 'conversation-commit', workspaceId: 'personal', id: 'conflict', summary: { updateTime: 1700002000, title: 'Newer Title' }, ...writeConversation(host, 'personal', newer) });
+  host.handle({ op: 'workspace-finish', workspaceId: 'personal', errors: [] });
+  host.handle({ op: 'run-finish' });
+  const seededMeta = readJsonFile(path.join(scopeDir(root), 'conversations', 'conflict', 'meta.json'));
+  const seededRaw = fs.readFileSync(path.join(scopeDir(root), 'conversations', 'conflict', 'raw.json'));
+
+  // Legacy run 1 carries an older version of the same conversation.
+  writeRun(root, {
+    runId: 'run-older',
+    conversations: [{ id: 'conflict', payload: conversation('conflict', { title: 'Older Title', update_time: 1700001000 }) }],
+  });
+  // Legacy run 2 is partial and references an attachment that is not on disk.
+  writeRun(root, {
+    runId: 'run-partial',
+    state: 'partial',
+    verificationState: 'partial',
+    conversations: [{ id: 'partial-one', payload: withAttachments(conversation('partial-one', { title: 'Partial One', update_time: 1700004000 }), ['file-missing']) }],
+  });
+  // Legacy run 3 belongs to a different account.
+  writeRun(root, {
+    runId: 'run-foreign',
+    email: 'other@example.invalid',
+    conversations: [{ id: 'foreign-conv', payload: conversation('foreign-conv', { title: 'Foreign', update_time: 1700005000 }) }],
+  });
+
+  const result = host.handle({ op: 'repo-import', email: EMAIL });
+  assert.equal(result.imported, 1);
+  assert.ok(result.skipped >= 1);
+  assert.deepEqual(result.quarantine, [{ source: 'runs/run-foreign', reason: 'identity-mismatch' }]);
+
+  const conflictRaw = fs.readFileSync(path.join(scopeDir(root), 'conversations', 'conflict', 'raw.json'));
+  assert.deepEqual(conflictRaw, seededRaw, 'older legacy version must not overwrite a newer snapshot');
+  const conflictMeta = readJsonFile(path.join(scopeDir(root), 'conversations', 'conflict', 'meta.json'));
+  assert.equal(conflictMeta.title, 'Newer Title');
+  assert.equal(conflictMeta.updateTime, 1700002000);
+  assert.deepEqual(conflictMeta.snapshot, seededMeta.snapshot);
+
+  const partialMeta = readJsonFile(path.join(scopeDir(root), 'conversations', 'partial-one', 'meta.json'));
+  assert.equal(partialMeta.snapshot.valid, true);
+  assert.equal(partialMeta.freshness.trusted, false);
+  assert.equal(partialMeta.freshness.reason, 'legacy-partial');
+  const partialItem = host.handle({ op: 'inventory', email: EMAIL, workspaceId: 'personal' }).items.find(item => item.id === 'partial-one');
+  assert.ok(partialItem.attachments.missing >= 1);
+  assert.equal(fs.existsSync(path.join(root, 'runs', 'run-partial', 'personal', 'raw', 'partial-one.json')), true);
+
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'conversations', 'foreign-conv')), false, 'foreign identity must never be written');
+});
+
+test('legacy ZIP import is identity-scoped, unverified, idempotent and rejects unsafe entries', async t => {
+  const root = tempRoot(t);
+  const host = new BackupHost(root);
+  enroll(host);
+  const importsDir = path.join(root, 'repository', 'imports');
+  fs.mkdirSync(importsDir, { recursive: true });
+
+  const zipConversation = (id, updateTime, attachment) => {
+    const payload = conversation(id, { title: `${id} title`, update_time: updateTime });
+    return attachment ? withAttachments(payload, [attachment]) : payload;
+  };
+  const manifest = (email = EMAIL, workspaceId = 'personal') => strToU8(JSON.stringify({ email, workspaceId }));
+
+  const legacyZip = zipSync({
+    'conversations.json': strToU8(JSON.stringify([zipConversation('zip-conv', 1700003000, 'file-z')])),
+    'files/file-z.txt': strToU8('zip-attachment'),
+    'manifest.json': manifest(),
+  });
+  const legacyFile = path.join(importsDir, 'legacy.zip');
+  fs.writeFileSync(legacyFile, legacyZip);
+  const legacyHash = digest(fs.readFileSync(legacyFile));
+
+  const noIdentityFile = path.join(importsDir, 'no-id.zip');
+  fs.writeFileSync(noIdentityFile, zipSync({ 'conversations.json': strToU8(JSON.stringify([zipConversation('noid-conv', 1700003100)])) }));
+
+  const mappedFile = path.join(importsDir, 'mapped.zip');
+  fs.writeFileSync(mappedFile, zipSync({ 'conversations.json': strToU8(JSON.stringify([zipConversation('mapped-conv', 1700003200)])) }));
+
+  const unsafeFile = path.join(importsDir, 'unsafe.zip');
+  fs.writeFileSync(unsafeFile, zipSync({
+    'conversations.json': strToU8(JSON.stringify([zipConversation('unsafe-conv', 1700003300)])),
+    'manifest.json': manifest(),
+    '../escape.txt': strToU8('escape'),
+  }));
+  const unsafeHash = digest(fs.readFileSync(unsafeFile));
+
+  const first = host.handle({ op: 'repo-import', email: EMAIL });
+  assert.equal(first.imported, 1);
+  assert.ok(first.quarantine.some(item => item.source === 'repository/imports/no-id.zip' && item.reason === 'unknown-identity'));
+  assert.ok(first.quarantine.some(item => item.source === 'repository/imports/mapped.zip' && item.reason === 'unknown-identity'));
+  assert.ok(first.quarantine.some(item => item.source === 'repository/imports/unsafe.zip' && item.reason === 'unsafe-zip-entry'));
+
+  const zipMeta = readJsonFile(path.join(scopeDir(root), 'conversations', 'zip-conv', 'meta.json'));
+  assert.equal(zipMeta.snapshot.valid, true);
+  assert.equal(zipMeta.freshness.trusted, false);
+  assert.equal(zipMeta.freshness.reason, 'legacy-zip');
+  assert.equal(zipMeta.importedFrom.kind, 'zip');
+  const filesState = readJsonFile(path.join(scopeDir(root), 'files.json'));
+  assert.equal(filesState.files['file-z'].state, 'unverified');
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'files', 'file-z.txt')), true);
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'conversations', 'noid-conv')), false);
+  assert.equal(fs.existsSync(path.join(scopeDir(root), 'conversations', 'unsafe-conv')), false);
+  assert.equal(fs.existsSync(path.join(root, 'escape.txt')), false, 'traversal entry must not write outside the root');
+  assert.equal(fs.existsSync(path.join(path.dirname(root), 'escape.txt')), false);
+  assert.equal(digest(fs.readFileSync(legacyFile)), legacyHash, 'source ZIP must not change');
+  assert.equal(digest(fs.readFileSync(unsafeFile)), unsafeHash, 'quarantined ZIP must not change');
+
+  // A rerun must not duplicate the imported ZIP conversation.
+  const rerun = host.handle({ op: 'repo-import', email: EMAIL });
+  assert.equal(rerun.imported, 0);
+  assert.equal(new BackupHost(root).handle({ op: 'inventory', email: EMAIL, workspaceId: 'personal' }).items.filter(item => item.id === 'zip-conv').length, 1);
+
+  // An explicit mapping supplies the missing identity for a trusted-account ZIP.
+  const mapped = host.handle({ op: 'repo-import', email: EMAIL, zipMappings: [{ file: 'mapped.zip', email: EMAIL, workspaceId: 'personal' }] });
+  assert.equal(mapped.imported, 1);
+  const mappedMeta = readJsonFile(path.join(scopeDir(root), 'conversations', 'mapped-conv', 'meta.json'));
+  assert.equal(mappedMeta.freshness.trusted, false);
+  assert.equal(mappedMeta.freshness.reason, 'legacy-zip');
+});
+
+test('interrupted import is idempotent and completes on rerun without duplicating durable data', async t => {
+  const root = tempRoot(t);
+  const payload = conversation('crashy', { title: 'Crashy', update_time: 1700006000 });
+  payload.mapping.a.message.metadata = { attachments: [{ id: 'file-crash' }] };
+  const runDir = writeRun(root, {
+    runId: 'run-crash',
+    conversations: [{ id: 'crashy', payload }],
+    files: [{ id: 'file-crash', name: 'file-crash.txt', data: Buffer.from('crash-attachment') }],
+  });
+  const sourceBefore = treeHash(runDir);
+  const faults = { beforeCatalogWrite: () => { throw new Error('simulated catalog failure'); } };
+  const host = new BackupHost(root, { repositoryFaults: faults });
+  enroll(host);
+
+  assert.throws(() => host.handle({ op: 'repo-import', email: EMAIL }), /simulated catalog failure/);
+  assert.equal(fs.existsSync(path.join(root, 'backup.lock')), false, 'failed import must release the lock');
+
+  delete faults.beforeCatalogWrite;
+  const result = host.handle({ op: 'repo-import', email: EMAIL });
+  // The failed transaction may have restored the complete pair before the
+  // catalog write failed, so either the rerun imports it or recognizes it.
+  assert.equal(result.imported + result.skipped, 1);
+
+  const conversationDir = path.join(scopeDir(root), 'conversations', 'crashy');
+  assert.deepEqual(fs.readdirSync(conversationDir).sort(), ['meta.json', 'raw.json'], 'no duplicate raw/meta or leftover stage files');
+  const catalog = readJsonFile(path.join(scopeDir(root), 'catalog.json'));
+  assert.equal(catalog.conversations.crashy.id, 'crashy');
+  assert.equal(Object.keys(catalog.conversations).filter(id => id === 'crashy').length, 1);
+  const ledger = readJsonFile(path.join(root, 'repository', 'imports', 'ledger.json'));
+  assert.equal(ledger.sources['runs/run-crash'].status, 'complete');
+  assert.equal(treeHash(runDir), sourceBefore, 'source must remain unchanged across the retry');
+});
