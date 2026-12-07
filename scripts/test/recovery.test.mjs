@@ -164,7 +164,7 @@ test('catalog and metadata rebuild from durable raw without inventing freshness'
   const two = conversation('two', { title: 'Two', update_time: 1700000400 });
   host.handle({ op: 'conversation-commit', workspaceId: 'personal', id: 'two', summary: { updateTime: 1700000400, title: 'Two' }, ...sendConversation(host, 'personal', two) });
   const fileBytes = Buffer.from('attachment-bytes');
-  host.handle({ op: 'chunk', workspaceId: 'personal', kind: 'file', id: 'file-abc', data: fileBytes.toString('base64'), offset: 0, last: true, meta: { fileName: 'a.txt', contentType: 'text/plain' } });
+  host.handle({ op: 'chunk', workspaceId: 'personal', kind: 'file', id: 'file-abc', data: fileBytes.toString('base64'), offset: 0, last: true, meta: { fileName: 'a.txt', contentType: 'text/plain', bytes: fileBytes.length, sha256: createHash('sha256').update(fileBytes).digest('hex') } });
   host.handle({ op: 'workspace-finish', workspaceId: 'personal', errors: [] });
   host.handle({ op: 'run-finish' });
 
@@ -205,7 +205,7 @@ test('verify locates raw and attachment corruption without modifying data', asyn
   const rawy = conversation('rawy', { title: 'Raw One', update_time: 1700000500 });
   host.handle({ op: 'conversation-commit', workspaceId: 'personal', id: 'rawy', summary: { updateTime: 1700000500, title: 'Raw One' }, ...sendConversation(host, 'personal', rawy) });
   const fileBytes = Buffer.from('valid-file-bytes');
-  host.handle({ op: 'chunk', workspaceId: 'personal', kind: 'file', id: 'file-abc', data: fileBytes.toString('base64'), offset: 0, last: true, meta: { fileName: 'a.txt', contentType: 'text/plain' } });
+  host.handle({ op: 'chunk', workspaceId: 'personal', kind: 'file', id: 'file-abc', data: fileBytes.toString('base64'), offset: 0, last: true, meta: { fileName: 'a.txt', contentType: 'text/plain', bytes: fileBytes.length, sha256: createHash('sha256').update(fileBytes).digest('hex') } });
   host.handle({ op: 'workspace-finish', workspaceId: 'personal', errors: [] });
   host.handle({ op: 'run-finish' });
 

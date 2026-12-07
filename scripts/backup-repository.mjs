@@ -26,6 +26,7 @@ function resolveWithin(base, ...parts) {
 export const accountKey = (email) => createHash('sha256').update(String(email).trim().toLowerCase()).digest('hex').slice(0, 24);
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+const sanitizeFailure = (value) => String(value ?? 'attachment transfer failed').replace(/https?:\/\/[^\s"']+/gi, '[url]').slice(0, 300);
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // ZIP entry names must stay inside the extraction scope. Absolute paths, drive
@@ -337,6 +338,30 @@ export class BackupRepository {
     return {};
   }
 
+  // Effective integrity state of one files.json entry. A `valid` entry is only
+  // valid while the bytes on disk still match the recorded size/hash: presence
+  // alone is not proof, and a same-size corruption must not stay reusable.
+  // The stat-size/mtime fast path avoids re-hashing untouched files.
+  fileState(scopeDir, entry) {
+    if (!entry || typeof entry !== 'object') return 'missing';
+    if (entry.state === 'failed') return 'failed';
+    if (entry.state === 'unverified') return 'unverified';
+    if (entry.state === 'corrupt') return 'corrupt';
+    if (entry.state !== 'valid') return 'missing';
+    if (typeof entry.path !== 'string' || typeof entry.sha256 !== 'string' || !Number.isInteger(entry.bytes)) return 'corrupt';
+    let file;
+    try { file = resolveWithin(scopeDir, entry.path); } catch { return 'corrupt'; }
+    let stat;
+    try { stat = fs.statSync(file); } catch { return 'missing'; }
+    if (!stat.isFile()) return 'missing';
+    if (stat.size !== entry.bytes) return 'corrupt';
+    // Hash every time: size and mtime can be preserved while the bytes change,
+    // and `valid` must always mean the recorded hash still matches the disk.
+    let data;
+    try { data = fs.readFileSync(file); } catch { return 'missing'; }
+    return data.length === entry.bytes && sha256(data) === entry.sha256 ? 'valid' : 'corrupt';
+  }
+
   attachmentsFor(scopeDir, id, files) {
     const empty = { valid: 0, missing: 0, failed: 0, unverified: 0, corrupt: 0 };
     let conversation;
@@ -351,12 +376,8 @@ export class BackupRepository {
       const fileId = ref?.fileId;
       if (typeof fileId !== 'string' || !fileId || seen.has(fileId)) continue;
       seen.add(fileId);
-      const entry = files[fileId];
-      if (!entry) counts.missing += 1;
-      else if (entry.state === 'valid') counts.valid += 1;
-      else if (entry.state === 'failed') counts.failed += 1;
-      else if (entry.state === 'unverified') counts.unverified += 1;
-      else if (entry.state === 'corrupt') counts.corrupt += 1;
+      const state = this.fileState(scopeDir, files[fileId]);
+      if (state === 'valid' || state === 'missing' || state === 'failed' || state === 'unverified' || state === 'corrupt') counts[state] += 1;
       else counts.missing += 1;
     }
     return counts;
@@ -552,14 +573,7 @@ export class BackupRepository {
       const fileId = ref?.fileId;
       if (typeof fileId !== 'string' || !fileId || seen.has(fileId)) continue;
       seen.add(fileId);
-      const entry = files[fileId];
-      const category = !entry
-        ? 'missing'
-        : entry.state === 'valid'
-          ? 'valid'
-          : entry.state === 'failed' || entry.state === 'corrupt' || entry.state === 'unverified'
-            ? entry.state
-            : 'missing';
+      const category = this.fileState(scope.dir, files[fileId]);
       fileIds[category].push(fileId);
     }
     return { refs, fileIds };
@@ -962,7 +976,7 @@ export class BackupRepository {
     }
   }
 
-  commitFile({ email, workspaceId, id, buffer, meta = {}, verified = true } = {}) {
+  commitFile({ email, workspaceId, id, buffer, meta = {}, verified } = {}) {
     const scope = this.scope(email, workspaceId);
     segment(id);
     if (!Buffer.isBuffer(buffer)) throw new Error('Invalid file buffer');
@@ -971,10 +985,24 @@ export class BackupRepository {
     const relative = `files/${id}${ext}`;
     const target = resolveWithin(scope.dir, 'files', `${id}${ext}`);
     const digest = createHash('sha256').update(buffer).digest('hex');
-    const expectedSha = typeof metaValue.sha256 === 'string' ? metaValue.sha256.trim().toLowerCase() : null;
+    const expectedSha = typeof metaValue.sha256 === 'string' && metaValue.sha256.trim() ? metaValue.sha256.trim().toLowerCase() : null;
     const expectedBytes = Number.isInteger(metaValue.bytes) ? metaValue.bytes : null;
     if (expectedSha && expectedSha !== digest) throw new Error('File hash mismatch');
     if (expectedBytes !== null && expectedBytes !== buffer.length) throw new Error('File size mismatch');
+    const filesFile = resolveWithin(scope.dir, 'files.json');
+    let state = { schemaVersion: SCHEMA_VERSION, files: {} };
+    if (fs.existsSync(filesFile)) {
+      try {
+        const existing = readJson(filesFile);
+        if (existing && existing.schemaVersion === SCHEMA_VERSION && existing.files && typeof existing.files === 'object') state = existing;
+      } catch { /* corrupt: the committed entry below is all this write can attest */ }
+    }
+    const existing = state.files[id];
+    // A healthy file with the same bytes is reused, never rewritten. This keeps
+    // a repeated healthy download a no-op and leaves mtime/content untouched.
+    if (existing && existing.state === 'valid' && existing.sha256 === digest && existing.bytes === buffer.length && this.fileState(scope.dir, existing) === 'valid') {
+      return { ...existing, reused: true };
+    }
     let previous = null;
     if (fs.existsSync(target)) previous = fs.readFileSync(target);
     const restorePrevious = () => {
@@ -992,24 +1020,29 @@ export class BackupRepository {
       restorePrevious();
       throw error;
     }
-    const now = new Date().toISOString();
-    const filesFile = resolveWithin(scope.dir, 'files.json');
-    let state = { schemaVersion: SCHEMA_VERSION, files: {} };
-    if (fs.existsSync(filesFile)) {
+    // Never destroy replaced bytes: an overwritten corrupt/old payload is kept
+    // under files/.quarantine/ before the new bytes take its place.
+    if (previous !== null && (!existing || existing.bytes !== previous.length || existing.sha256 !== sha256(previous))) {
       try {
-        const existing = readJson(filesFile);
-        if (existing && existing.schemaVersion === SCHEMA_VERSION && existing.files && typeof existing.files === 'object') state = existing;
-      } catch { /* corrupt: rebuild unknown entries from what this write knows */ }
+        const quarantineDir = resolveWithin(scope.dir, 'files', '.quarantine');
+        fs.mkdirSync(quarantineDir, { recursive: true });
+        fs.writeFileSync(resolveWithin(quarantineDir, `${id}-${Date.now()}-${randomBytes(4).toString('hex')}`), previous);
+      } catch { /* quarantine is best effort; the new commit is still valid */ }
     }
+    const now = new Date().toISOString();
+    // A file is only `valid` when the caller supplied both a size and a hash and
+    // the freshly written bytes match them. Presence/absence of metadata alone
+    // never proves download integrity, so anything else stays `unverified`.
+    const integrityVerified = verified !== false && expectedSha !== null && expectedBytes !== null && expectedSha === digest && expectedBytes === buffer.length;
     const entry = {
       path: relative,
       bytes: buffer.length,
       sha256: digest,
       contentType: metaValue.contentType ?? 'application/octet-stream',
       fileName: metaValue.fileName ?? path.basename(relative),
-      state: verified === false ? 'unverified' : 'valid',
+      state: integrityVerified ? 'valid' : 'unverified',
       fetchedAt: now,
-      verifiedAt: verified === false ? null : now,
+      verifiedAt: integrityVerified ? now : null,
     };
     try {
       this.fault('beforeFilesWrite', { kind: 'file', id, file: filesFile, phase: 'files' });
@@ -1018,7 +1051,41 @@ export class BackupRepository {
       restorePrevious();
       throw error;
     }
-    return entry;
+    return { ...entry, reused: false };
+  }
+
+  // Record an independent attachment failure without touching the conversation
+  // snapshot. A previously valid and still-healthy file is never downgraded: an
+  // extra failed attempt must not invalidate usable local bytes.
+  markFileFailed({ email, workspaceId, id, error = null, meta = {} } = {}) {
+    const scope = this.scope(email, workspaceId);
+    segment(id);
+    const metaValue = meta && typeof meta === 'object' ? meta : {};
+    const filesFile = resolveWithin(scope.dir, 'files.json');
+    let state = { schemaVersion: SCHEMA_VERSION, files: {} };
+    if (fs.existsSync(filesFile)) {
+      try {
+        const existing = readJson(filesFile);
+        if (existing && existing.schemaVersion === SCHEMA_VERSION && existing.files && typeof existing.files === 'object') state = existing;
+      } catch { /* corrupt state is replaced by the failure entry */ }
+    }
+    const previous = state.files[id] && typeof state.files[id] === 'object' ? state.files[id] : null;
+    if (previous && previous.state === 'valid' && this.fileState(scope.dir, previous) === 'valid') return { ...previous };
+    const ext = fileExtension(metaValue);
+    const entry = {
+      ...(previous ?? {}),
+      path: typeof previous?.path === 'string' ? previous.path : `files/${id}${ext}`,
+      bytes: Number.isInteger(previous?.bytes) ? previous.bytes : (Number.isInteger(metaValue.bytes) ? metaValue.bytes : null),
+      sha256: typeof previous?.sha256 === 'string' ? previous.sha256 : (typeof metaValue.sha256 === 'string' && metaValue.sha256.trim() ? metaValue.sha256.trim().toLowerCase() : null),
+      contentType: previous?.contentType ?? metaValue.contentType ?? 'application/octet-stream',
+      fileName: previous?.fileName ?? metaValue.fileName ?? `${id}${ext}`,
+      state: 'failed',
+      fetchedAt: new Date().toISOString(),
+      verifiedAt: null,
+      error: sanitizeFailure(error),
+    };
+    atomicWriteJson(filesFile, { ...state, files: { ...state.files, [id]: entry } });
+    return { ...entry };
   }
 
   inventory({ email, workspaceId, offset = 0, limit = 200 } = {}) {

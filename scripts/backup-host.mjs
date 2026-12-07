@@ -369,10 +369,17 @@ export class BackupHost {
       catch { throw new Error('Conversation snapshot is not readable'); }
       let refs = [];
       try { refs = extractFileReferences(raw) ?? []; } catch { refs = []; }
+      // Expose per-reference integrity so the client requests only broken files.
+      // The host is the only party that can inspect the bytes on disk.
+      const summary = this.repository.attachmentSummary(run.email, workspaceId, id);
+      const states = new Map();
+      for (const [state, ids] of Object.entries(summary.fileIds)) {
+        for (const fileId of ids) states.set(fileId, state);
+      }
       return {
         refs: refs
           .filter(ref => ref && typeof ref.fileId === 'string' && ref.fileId)
-          .map(ref => ({ fileId: ref.fileId, type: ref.type ?? null, metadata: ref.metadata ?? null, conversationId: id })),
+          .map(ref => ({ fileId: ref.fileId, type: ref.type ?? null, metadata: ref.metadata ?? null, conversationId: id, state: states.get(ref.fileId) ?? 'missing' })),
       };
     }
     if (m.op === 'chunk' && this.repoRun) return this.repoChunk(m);
@@ -450,15 +457,25 @@ export class BackupHost {
       }
       const planned = [...ws.planned];
       const deferred = [];
+      const repaired = [];
       const uncommitted = [];
+      let deferredRefs = 0;
       for (const id of planned) {
         if (ws.committed.has(id)) continue;
         const reason = ws.plan?.items.find(item => item.id === id)?.reason;
-        if (reason === 'attachment-repair') deferred.push(id);
-        else uncommitted.push(id);
+        if (reason === 'attachment-repair') {
+          // No detail request is needed: the stored raw snapshot is the source
+          // of truth. Only an attachment that is still broken keeps the scope
+          // partial; a repaired one lets the workspace complete.
+          const states = this.repository.attachmentSummary(run.email, workspaceId, id).fileIds;
+          const broken = [...new Set([...states.missing, ...states.failed, ...states.corrupt, ...states.unverified])];
+          if (!broken.length) { repaired.push(id); continue; }
+          deferred.push(id);
+          deferredRefs += broken.length;
+        } else uncommitted.push(id);
       }
       if (uncommitted.length) errors.push({ category: 'commit', message: `${uncommitted.length} planned conversations were not committed` });
-      if (deferred.length) errors.push({ category: 'attachments', message: `${deferred.length} conversations need attachment repair (deferred to a later stage)` });
+      if (deferred.length) errors.push({ category: 'attachments', message: `${deferred.length} conversations still need ${deferredRefs} attachments (missing/failed/corrupt/unverified)` });
       if (!ws.indexComplete) errors.push({ category: 'index', message: 'Conversation index was incomplete' });
       const conversationCount = this.repository.conversationCount(run.email, workspaceId);
       ws.finished = true;
@@ -470,6 +487,10 @@ export class BackupHost {
         planned: planned.length,
         committed: ws.committed.size,
         deferred: deferred.length,
+        repaired: repaired.length,
+        attachmentsDownloaded: ws.stats.attachmentsDownloaded,
+        attachmentsReused: ws.stats.attachmentsReused,
+        attachmentsFailed: ws.stats.attachmentsFailed,
         skipped: ws.stats.skipped,
         new: ws.stats.new,
         updated: ws.stats.updated,
@@ -513,6 +534,9 @@ export class BackupHost {
           indexComplete: ws?.indexComplete === true,
           conversationCount: this.repository.conversationCount(run.email, a.id),
           counts: { ...(ws?.stats ?? freshRepoStats()), planned: ws?.planned.size ?? 0, committed: ws?.committed.size ?? 0 },
+          attachmentsDownloaded: ws?.stats.attachmentsDownloaded ?? 0,
+          attachmentsReused: ws?.stats.attachmentsReused ?? 0,
+          attachmentsFailed: ws?.stats.attachmentsFailed ?? 0,
           auxiliary: ws?.stats.auxiliary ?? {},
           requests: { ...(ws?.stats.requests ?? freshRepoStats().requests) },
           durationMs: typeof ws?.startedAt === 'number' ? Date.now() - ws.startedAt : null,
@@ -690,14 +714,46 @@ export class BackupHost {
     if (!m.last) return { ok: true };
     if (m.kind === 'file') {
       const buffer = fs.readFileSync(temp);
+      const ws = run.scopes.get(workspaceId);
+      const meta = m.meta && typeof m.meta === 'object' ? m.meta : {};
+      const digest = createHash('sha256').update(buffer).digest('hex');
+      const expectedSha = typeof meta.sha256 === 'string' && meta.sha256.trim() ? meta.sha256.trim().toLowerCase() : null;
+      const expectedBytes = Number.isInteger(meta.bytes) ? meta.bytes : null;
+      // One completed file transfer, regardless of reuse or integrity outcome.
+      ws.stats.requests.attachment += 1;
       try {
-        const entry = this.repository.commitFile({ email: run.email, workspaceId, id, buffer, meta: m.meta ?? {} });
+        if ((expectedSha !== null && expectedSha !== digest) || (expectedBytes !== null && expectedBytes !== buffer.length)) {
+          // The transfer finished but the bytes do not match the supplied
+          // metadata. Record an independent failure; never write corrupt bytes
+          // and never invalidate the already-stored conversation snapshot.
+          const entry = this.repository.markFileFailed({
+            email: run.email, workspaceId, id, meta,
+            error: expectedSha !== null && expectedSha !== digest ? 'attachment hash mismatch' : 'attachment size mismatch',
+          });
+          ws.stats.attachmentsFailed += 1;
+          return { ok: true, file: entry, state: 'failed' };
+        }
+        const files = this.repository.readFiles(ws.scope);
+        const existing = files[id];
+        if (existing && existing.state === 'valid' && existing.sha256 === digest && existing.bytes === buffer.length
+          && this.repository.fileState(ws.scope.dir, existing) === 'valid') {
+          // Same hash as a healthy local file: reuse it without rewriting.
+          ws.stats.attachmentsReused += 1;
+          return { ok: true, file: existing, reused: true };
+        }
+        const verified = expectedSha !== null && expectedBytes !== null && expectedSha === digest && expectedBytes === buffer.length;
+        const entry = this.repository.commitFile({ email: run.email, workspaceId, id, buffer, meta, verified });
+        ws.stats.attachmentsDownloaded += 1;
+        return { ok: true, file: entry, reused: false };
+      } catch (error) {
+        try {
+          this.repository.markFileFailed({ email: run.email, workspaceId, id, meta, error: sanitizeMessage(error) });
+        } catch { /* the failure report below still stands */ }
+        ws.stats.attachmentsFailed += 1;
+        return { ok: true, file: null, state: 'failed' };
+      } finally {
         fs.rmSync(temp, { force: true });
         run.transfers.delete(key);
-        return { ok: true, file: entry };
-      } catch (error) {
-        run.transfers.delete(key);
-        throw error;
       }
     }
     return { ok: true };
