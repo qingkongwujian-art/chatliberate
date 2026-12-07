@@ -146,8 +146,24 @@ export class BackupHost {
       } catch { /* missing or unreadable lock is already released */ }
     }
   }
+  // Latest complete full-range success report, read defensively for the
+  // management UI. A legacy pointer (runDir only), a missing file or an
+  // invalid/unreadable report simply renders as absent.
+  latestReport() {
+    try {
+      const latestFile = path.join(this.root, 'latest-success.json');
+      if (!fs.existsSync(latestFile)) return null;
+      const latest = json(latestFile);
+      if (!latest || typeof latest.reportPath !== 'string') return null;
+      const reportFile = path.resolve(latest.reportPath);
+      if (!reportFile.startsWith(path.resolve(this.root) + path.sep) || !fs.existsSync(reportFile)) return null;
+      const report = json(reportFile);
+      if (!report || typeof report !== 'object' || Array.isArray(report) || typeof report.state !== 'string') return null;
+      return { ...report, reportPath: reportFile };
+    } catch { return null; }
+  }
   config() {
-    return { ...json(this.configFile), times:scheduleTimes(json(this.configFile)), root: this.root, status: fs.existsSync(this.statusFile) ? json(this.statusFile) : { state: 'not-started' } };
+    return { ...json(this.configFile), times:scheduleTimes(json(this.configFile)), root: this.root, status: fs.existsSync(this.statusFile) ? json(this.statusFile) : { state: 'not-started' }, latestReport: this.latestReport() };
   }
   log(event, details = {}) {
     fs.appendFileSync(path.join(this.root, 'backup.log'), JSON.stringify({ at: new Date().toISOString(), event, ...details }) + '\n');
