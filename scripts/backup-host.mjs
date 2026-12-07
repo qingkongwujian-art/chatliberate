@@ -30,8 +30,10 @@ function fileExtension(meta = {}) {
   return ({ 'image/jpeg': '.jpeg', 'image/jpg': '.jpeg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[meta.contentType?.split(';')[0].trim()] || '';
 }
 export class BackupHost {
-  constructor(root = ROOT) {
+  constructor(root = ROOT, { repositoryFaults } = {}) {
     this.root = root;
+    // Test seam only: forwarded to BackupRepository so write failures can be simulated.
+    this.repositoryFaults = repositoryFaults ?? {};
     fs.mkdirSync(root, { recursive: true });
     this.configFile = path.join(root, 'config.json');
     if (!fs.existsSync(this.configFile)) writeJson(this.configFile, { expectedEmail: null, times:[{hour:12,minute:30},{hour:18,minute:0}], enabled: true });
@@ -40,25 +42,53 @@ export class BackupHost {
     this.repoRun = undefined;
     this.statusFile = path.join(root, 'status.json');
   }
+  repositoryOptions() {
+    return { faults: this.repositoryFaults };
+  }
   acquireLock() {
     const lockFile = path.join(this.root, 'backup.lock');
-    try { this.lock = fs.openSync(lockFile, 'wx'); }
-    catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const pid = Number(fs.readFileSync(lockFile, 'utf8'));
-      let alive = true;
-      try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH' || !pid) alive = false; }
-      if (alive) throw new Error('Another backup process is running');
-      fs.unlinkSync(lockFile);
-      this.lock = fs.openSync(lockFile, 'wx');
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let fd;
+      try {
+        fd = fs.openSync(lockFile, 'wx');
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        let pid;
+        try { pid = Number(fs.readFileSync(lockFile, 'utf8').trim()); }
+        catch (readError) { if (readError.code === 'ENOENT') continue; throw readError; }
+        let alive = false;
+        if (Number.isInteger(pid) && pid > 0) {
+          try { process.kill(pid, 0); alive = true; }
+          catch (killError) { if (killError.code === 'EPERM') alive = true; else if (killError.code !== 'ESRCH') throw killError; }
+        }
+        if (alive) throw new Error('Another backup process is running');
+        try { fs.unlinkSync(lockFile); } catch (unlinkError) { if (unlinkError.code !== 'ENOENT') throw unlinkError; }
+        continue;
+      }
+      try {
+        fs.writeFileSync(fd, String(process.pid));
+        fs.fsyncSync(fd);
+      } catch (error) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
+        throw error;
+      }
+      this.lock = fd;
+      this.lockFile = lockFile;
+      return;
     }
-    fs.writeFileSync(this.lock, String(process.pid));
+    throw new Error('Another backup process is running');
   }
   releaseLock() {
     if (this.lock !== undefined) {
       try { fs.closeSync(this.lock); } catch { /* already closed */ }
       this.lock = undefined;
-      fs.rmSync(path.join(this.root, 'backup.lock'), { force: true });
+      const lockFile = this.lockFile ?? path.join(this.root, 'backup.lock');
+      this.lockFile = undefined;
+      try {
+        // Never delete a lock another process reclaimed between close and cleanup.
+        if (fs.readFileSync(lockFile, 'utf8').trim() === String(process.pid)) fs.unlinkSync(lockFile);
+      } catch { /* missing or unreadable lock is already released */ }
     }
   }
   config() {
@@ -134,10 +164,12 @@ export class BackupHost {
       m.accounts.forEach(a => segment(a.id));
       this.acquireLock();
       try {
-        this.repository = new BackupRepository(this.root);
+        this.repository = new BackupRepository(this.root, this.repositoryOptions());
         this.repository.ensure();
         const scopes = new Map();
         for (const account of m.accounts) scopes.set(account.id, this.repository.openScope({ email: m.email, workspaceId: account.id, name: account.name }));
+        // Recover interrupted commits/transfers before accepting new chunks.
+        this.repository.recoverAll();
         const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
         this.repoRun = {
           runId,
@@ -168,7 +200,7 @@ export class BackupHost {
       const workspaceId = segment(m.workspaceId);
       if (!this.repository) {
         if (this.runDir || this.repoRun) throw new Error('Backup is already running');
-        this.repository = new BackupRepository(this.root);
+        this.repository = new BackupRepository(this.root, this.repositoryOptions());
         if (!fs.existsSync(path.join(this.repository.dir, 'schema.json'))) throw new Error('Repository is not initialized');
       }
       return this.repository.inventory({ email: m.email, workspaceId, offset: m.offset ?? 0, limit: m.limit ?? 200 });
@@ -205,6 +237,10 @@ export class BackupHost {
       const run = this.repoRun;
       if (run.accounts.some(a => !run.finished.has(a.id))) throw new Error('Not all workspaces were finished');
       const finishedAt = new Date().toISOString();
+      for (const account of run.accounts) {
+        try { this.repository.cleanupTransfers(run.email, account.id); } catch { /* report the run regardless */ }
+      }
+      run.transfers.clear();
       const scopes = run.accounts.map(a => {
         const errors = run.workspaceErrors.get(a.id) ?? [];
         return { workspaceId: a.id, state: errors.length ? 'partial' : 'complete', errors, conversationCount: this.repository.conversationCount(run.email, a.id) };
@@ -394,7 +430,11 @@ export class BackupHost {
       const run = this.repoRun;
       const finishedAt = new Date().toISOString();
       try {
-        const repository = this.repository ?? new BackupRepository(this.root);
+        const repository = this.repository ?? new BackupRepository(this.root, this.repositoryOptions());
+        for (const account of run.accounts) {
+          try { repository.cleanupTransfers(run.email, account.id); } catch { /* best effort */ }
+        }
+        run.transfers.clear();
         const reportPath = repository.writeReport(run.runId, {
           schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state: 'failed',
           scopes: run.accounts.map(a => ({ workspaceId: a.id, state: 'failed', errors: [{ category: 'unknown', message: String(reason ?? 'Backup failed').slice(0, 300) }] })),
