@@ -8,7 +8,7 @@
 
 **Blocked by:** 10-management-force-refresh.md, 11-offline-zip.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q5,Q27,Q30; T20,T21,T22
 
