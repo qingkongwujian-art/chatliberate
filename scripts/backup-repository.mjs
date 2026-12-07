@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { unzipSync } from 'fflate';
-import { extractFileReferences } from '../packages/core/dist/index.js';
+import { extractFileReferences, normalizeConversationSummary } from '../packages/core/dist/index.js';
 
 export const SCHEMA_VERSION = 1;
 const SAFE = /^[a-zA-Z0-9_-]{1,180}$/;
@@ -116,7 +116,7 @@ function safeReaddir(dir) {
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
 }
 
-function listingHash(listing) {
+export function listingHash(listing) {
   return createHash('sha256').update(JSON.stringify([
     listing.updateTime ?? null,
     listing.title ?? null,
@@ -124,6 +124,56 @@ function listingHash(listing) {
     listing.projectId ?? null,
     listing.projectName ?? null,
   ])).digest('hex');
+}
+
+// Reduce any API/normalized summary (snake_case or camelCase aliases) to the
+// five listing fields that participate in freshness comparison.
+export function normalizeListing(summary) {
+  const value = normalizeConversationSummary(summary ?? {});
+  if (!value.id || !SAFE.test(value.id)) throw new Error('Unsafe or missing identifier');
+  return {
+    id: value.id,
+    updateTime: value.update_time,
+    createTime: value.create_time,
+    title: value.title,
+    archived: value.archived,
+    projectId: value.projectId,
+    projectName: value.projectName,
+  };
+}
+
+// Same conversation id can appear on the ordinary, archived and project pages.
+// Merge into one listing: newest update_time wins for time/title, project and
+// archive annotations are filled from whichever page provided them.
+export function mergeListing(existing, incoming) {
+  const base = existing && typeof existing === 'object' ? existing : {};
+  const next = incoming && typeof incoming === 'object' ? incoming : {};
+  const baseTime = typeof base.updateTime === 'number' ? base.updateTime : null;
+  const nextTime = typeof next.updateTime === 'number' ? next.updateTime : null;
+  const newest = nextTime !== null && (baseTime === null || nextTime > baseTime) ? next : baseTime !== null ? base : next;
+  return {
+    id: next.id ?? base.id ?? null,
+    updateTime: newest.updateTime ?? null,
+    createTime: base.createTime ?? next.createTime ?? null,
+    title: newest.title ?? base.title ?? next.title ?? null,
+    archived: base.archived === true || next.archived === true,
+    projectId: next.projectId ?? base.projectId ?? null,
+    projectName: next.projectName ?? base.projectName ?? null,
+  };
+}
+
+export function mergeIndexItems(items = []) {
+  const merged = new Map();
+  let duplicates = 0;
+  for (const item of items) {
+    const listing = normalizeListing(item);
+    const existing = merged.get(listing.id);
+    if (existing) {
+      duplicates += 1;
+      merged.set(listing.id, mergeListing(existing, listing));
+    } else merged.set(listing.id, listing);
+  }
+  return { items: [...merged.values()], duplicates };
 }
 
 export class BackupRepository {
@@ -338,16 +388,180 @@ export class BackupRepository {
     }
   }
 
-  readMeta(email, workspaceId, id) {
+  readMetaInScope(scope, id) {
     segment(id);
-    let scope;
-    try { scope = this.scope(email, workspaceId); } catch { return null; }
     const file = resolveWithin(scope.dir, 'conversations', id, 'meta.json');
     if (!fs.existsSync(file)) return null;
     try {
       const value = readJson(file);
       return value && value.schemaVersion === SCHEMA_VERSION && value.id === id ? value : null;
     } catch { return null; }
+  }
+
+  readMeta(email, workspaceId, id) {
+    segment(id);
+    let scope;
+    try { scope = this.scope(email, workspaceId); } catch { return null; }
+    return this.readMetaInScope(scope, id);
+  }
+
+  /* ---------- incremental index reconciliation and planning ---------- */
+
+  // Compare a complete cloud listing with the durable snapshots in one scope.
+  // Only a complete listing may touch cloudMissing or grant freshness; an
+  // incomplete scan leaves every previous flag and trust decision untouched.
+  reconcileIndex({ email, workspaceId, items = [], runId, complete = false } = {}) {
+    const scope = this.scope(email, workspaceId);
+    const { items: listings, duplicates } = mergeIndexItems(items);
+    const scanned = listings.length;
+    if (complete !== true) return { scanned, duplicates, cloudMissing: 0, complete: false };
+    const incoming = new Map(listings.map(item => [item.id, item]));
+    const conversationsDir = resolveWithin(scope.dir, 'conversations');
+    const files = this.readFiles(scope);
+    const catalog = this.readCatalog(scope);
+    const now = new Date().toISOString();
+    let cloudMissing = 0;
+    for (const entry of safeReaddir(conversationsDir)) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || !SAFE.test(entry.name)) continue;
+      const id = entry.name;
+      const meta = this.readMetaInScope(scope, id);
+      if (!meta) continue;
+      const listing = incoming.get(id);
+      let next;
+      if (!listing) {
+        cloudMissing += 1;
+        next = {
+          ...meta,
+          cloudMissing: { at: now, runId: typeof runId === 'string' ? runId : null },
+          freshness: { trusted: false, reason: 'cloud-missing' },
+          updatedAt: now,
+        };
+      } else {
+        const hash = listingHash(listing);
+        const previous = meta.listing && typeof meta.listing === 'object' ? meta.listing : {};
+        const previousHash = typeof previous.hash === 'string' ? previous.hash : listingHash(previous);
+        const matched = previousHash === hash && (previous.updateTime ?? null) === listing.updateTime;
+        const priorReason = typeof meta.freshness?.reason === 'string' && meta.freshness.reason.trim() ? meta.freshness.reason : 'unverified';
+        let freshness;
+        if (meta.snapshot?.valid !== true) freshness = { trusted: false, reason: 'local-snapshot-missing' };
+        else if (matched && meta.freshness?.trusted === true) freshness = { trusted: true, reason: 'index-verified' };
+        // Trust is maintained, never invented: a snapshot whose listing could not
+        // be verified before stays untrusted until a detail refresh commits it.
+        else if (matched) freshness = { trusted: false, reason: priorReason === 'cloud-missing' ? 'unverified' : priorReason };
+        else freshness = { trusted: false, reason: 'listing-changed' };
+        next = {
+          ...meta,
+          listing: { ...listing, hash, seenAt: now },
+          freshness,
+          cloudMissing: null,
+          updatedAt: now,
+        };
+      }
+      atomicWriteJson(resolveWithin(conversationsDir, id, 'meta.json'), next);
+      const item = this.inventoryItem(next, scope.dir, files);
+      if (item) catalog.conversations[id] = item;
+      else delete catalog.conversations[id];
+    }
+    atomicWriteJson(resolveWithin(scope.dir, 'catalog.json'), catalog);
+    return { scanned, duplicates, cloudMissing, complete: true };
+  }
+
+  // Attachments referenced by a stored raw snapshot, classified against
+  // files.json. Read-only: no network and no reuse decision here.
+  attachmentStates(scope, id, files) {
+    const fileIds = { valid: [], missing: [], failed: [], corrupt: [], unverified: [] };
+    let raw;
+    try { raw = readJson(resolveWithin(scope.dir, 'conversations', id, 'raw.json')); }
+    catch { return { refs: [], fileIds }; }
+    let refs = [];
+    try { refs = extractFileReferences(raw) ?? []; } catch { refs = []; }
+    const seen = new Set();
+    for (const ref of refs) {
+      const fileId = ref?.fileId;
+      if (typeof fileId !== 'string' || !fileId || seen.has(fileId)) continue;
+      seen.add(fileId);
+      const entry = files[fileId];
+      const category = !entry
+        ? 'missing'
+        : entry.state === 'valid'
+          ? 'valid'
+          : entry.state === 'failed' || entry.state === 'corrupt' || entry.state === 'unverified'
+            ? entry.state
+            : 'missing';
+      fileIds[category].push(fileId);
+    }
+    return { refs, fileIds };
+  }
+
+  attachmentSummary(email, workspaceId, id) {
+    const scope = this.scope(email, workspaceId);
+    segment(id);
+    return this.attachmentStates(scope, id, this.readFiles(scope));
+  }
+
+  planReason(scope, files, listing, { forceAll, forceIds }) {
+    const id = listing.id;
+    const conversationDir = resolveWithin(scope.dir, 'conversations', id);
+    const meta = this.readMetaInScope(scope, id);
+    if (!meta) return { reason: fs.existsSync(conversationDir) ? 'local-snapshot-missing' : 'new' };
+    if (forceAll || forceIds.has(id)) return { reason: 'force' };
+    // Metadata rebuilt from raw bytes (missing/corrupt meta) has no listing to
+    // compare against, so it is treated as a missing local snapshot.
+    if (meta.freshness?.reason === 'missing-metadata') return { reason: 'local-snapshot-missing' };
+    const snapshot = meta.snapshot ?? {};
+    const rawFile = resolveWithin(conversationDir, 'raw.json');
+    const metaFile = resolveWithin(conversationDir, 'meta.json');
+    // Hash the bytes, not only the size: same-size corruption must be repaired
+    // from cloud rather than silently planned as unchanged.
+    let pairValid = false;
+    if (snapshot.valid === true && fs.existsSync(rawFile)) {
+      try { pairValid = this.inspectConversationPair(rawFile, metaFile, id).pairValid; }
+      catch { pairValid = false; }
+    }
+    if (snapshot.valid !== true || !pairValid) return { reason: 'local-snapshot-missing' };
+    const storedUpdate = typeof meta.updateTime === 'number' ? meta.updateTime : null;
+    const incomingUpdate = typeof listing.updateTime === 'number' ? listing.updateTime : null;
+    if (storedUpdate === null || incomingUpdate === null || incomingUpdate < storedUpdate) return { reason: 'uncertain' };
+    if (meta.freshness?.trusted !== true) {
+      return { reason: meta.freshness?.reason === 'listing-changed' ? 'changed' : 'uncertain' };
+    }
+    const hash = listingHash(listing);
+    if (incomingUpdate !== storedUpdate || hash !== (meta.listing?.hash ?? null)) return { reason: 'changed' };
+    const states = this.attachmentStates(scope, id, files).fileIds;
+    const broken = [...new Set([...states.missing, ...states.failed, ...states.corrupt, ...states.unverified])];
+    if (broken.length) return { reason: 'attachment-repair', fileIds: broken };
+    return { reason: null };
+  }
+
+  // Decide what actually needs a detail request. Only actionable items are
+  // returned; every index entry is counted in stats.
+  planWorkspace({ email, workspaceId, indexItems = [], runId, options = {} } = {}) {
+    const scope = this.scope(email, workspaceId);
+    const { items: listings, duplicates } = mergeIndexItems(indexItems);
+    const files = this.readFiles(scope);
+    const forceAll = options.forceAll === true;
+    const forceIds = new Set(Array.isArray(options.forceConversationIds) ? options.forceConversationIds : []);
+    const stats = { scanned: listings.length, new: 0, changed: 0, uncertain: 0, forced: 0, localSnapshotMissing: 0, attachmentRepair: 0, skipped: 0, duplicates };
+    const key = {
+      new: 'new',
+      changed: 'changed',
+      uncertain: 'uncertain',
+      force: 'forced',
+      'local-snapshot-missing': 'localSnapshotMissing',
+      'attachment-repair': 'attachmentRepair',
+    };
+    const items = [];
+    for (const listing of listings) {
+      const decision = this.planReason(scope, files, listing, { forceAll, forceIds });
+      if (decision.reason === null) { stats.skipped += 1; continue; }
+      stats[key[decision.reason]] += 1;
+      const item = { id: listing.id, summary: listing, reason: decision.reason };
+      if (decision.fileIds?.length) item.fileIds = decision.fileIds;
+      items.push(item);
+    }
+    const time = (value) => (typeof value === 'number' ? value : -Infinity);
+    items.sort((a, b) => time(b.summary.updateTime) - time(a.summary.updateTime) || a.id.localeCompare(b.id));
+    return { items, indexComplete: options.indexComplete !== false, stats };
   }
 
   /* ---------- conversation transaction + recovery helpers ---------- */
