@@ -14,6 +14,7 @@
     "build:backup": "npm run build -w @chatliberate/core && node scripts/build-backup.mjs",
     "install:backup": "node scripts/install-backup.mjs",
     "rebind:backup": "node scripts/rebind-backup-account.mjs",
+    "upgrade:backup": "node scripts/upgrade-backup.mjs",
     "test:backup": "node scripts/test/run-backup-tests.mjs",
     "dev": "npm run build -w @chatliberate/core -- --watch",
     "test": "npm run build -w @chatliberate/core && npm run test -w @chatliberate/core"
