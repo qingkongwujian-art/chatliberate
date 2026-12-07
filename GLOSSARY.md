@@ -41,3 +41,9 @@ A rebuildable inventory of locally preserved data and its backup status, distinc
 
 **Derived Markdown**:
 A human-readable representation of a Conversation Snapshot, not the authoritative backup data.
+
+**Legacy Backup Run**:
+A pre-upgrade independent local full-backup directory under runs/, preserved unchanged and eligible for validated repository initialization.
+
+**Backup Run Report**:
+A lightweight per-run record of backup outcomes and elapsed time, not a duplicate full dataset.
