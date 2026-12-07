@@ -28,7 +28,7 @@
     return headers;
   }
   async function fetchSessionFromPage() {
-    const response = await fetch("/api/auth/session", { credentials: "include" });
+    const response = await fetch("/api/auth/session", { credentials: "include", cache: "no-store" });
     if (!response.ok) {
       throw new Error("Not logged in to ChatGPT. Open chatgpt.com and sign in first.");
     }
@@ -40,6 +40,7 @@
     return {
       accessToken: data.accessToken,
       accountId: accountId ?? data.account?.id,
+      reportedAccountId: data.account?.id,
       userId: data.user?.id,
       email: data.user?.email
     };
@@ -51,7 +52,7 @@
   }
   async function fetchWithRetry(url, options, retries = 5) {
     for (let attempt = 0; attempt < retries; attempt++) {
-      const response = await fetch(url, options);
+      const response = await fetch(url, { ...options, cache: "no-store" });
       if (response.status === 401 || response.status === 403) {
         const error = new Error(
           `Authentication failed (${response.status}). Refresh ChatGPT and try again.`
@@ -283,7 +284,37 @@
         }
       }
     }
-    return files;
+    for (const [nodeId, node] of Object.entries(mapping)) {
+      const content = node.message?.content;
+      const texts = [...(content?.parts ?? []).filter((p) => typeof p === "string"), content?.text ?? ""];
+      const links = [...new Set(texts.flatMap((text) => [...text.matchAll(/sandbox:(\/mnt\/data\/[^)\s"'<>]+)/g)].map((match) => match[0])))];
+      links.forEach((source, i) => {
+        const messageId = node.message?.id ?? node.id ?? nodeId;
+        const safe = (s) => s.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 70);
+        let sandboxPath = source.slice("sandbox:".length);
+        try {
+          sandboxPath = decodeURIComponent(sandboxPath);
+        } catch {
+        }
+        files.push({
+          fileId: `sandbox-${safe(conversationId)}-${safe(messageId)}-${i}`,
+          conversationId,
+          type: "attachment",
+          metadata: { sandboxPath, messageId, source, fileName: sandboxPath.split("/").pop() }
+        });
+      });
+    }
+    for (const node of Object.values(mapping)) {
+      const attachments = node.message?.metadata?.attachments;
+      if (!Array.isArray(attachments)) continue;
+      for (const attachment of attachments) {
+        if (!attachment || typeof attachment !== "object") continue;
+        const item = attachment;
+        if (typeof item.id !== "string" || !item.id) continue;
+        files.push({ fileId: item.id, conversationId, type: "attachment", metadata: item });
+      }
+    }
+    return [...new Map(files.map((ref) => [ref.fileId, ref])).values()];
   }
   var DIRECTIVE_OPEN = /^:::+[a-zA-Z][\w-]*(\{[^}]*\})?\s*$/;
   var DIRECTIVE_CLOSE = /^:::+\s*$/;
@@ -595,7 +626,7 @@ ${sharedBlock}`;
     if (projectName) {
       return {
         path: `markdown/projects/${slugifySegment(projectName)}/${fname}`,
-        filesRelPath: "../../files",
+        filesRelPath: "../../../files",
         projectName,
         archived: meta.archived
       };
@@ -645,7 +676,8 @@ ${sharedBlock}`;
     ];
     const linkLine = (e) => {
       const date = e.updateTime || e.createTime ? formatDate(e.updateTime ?? e.createTime).slice(0, 10) : "unknown";
-      return `- [${e.title || "Untitled"}](${e.path}) \u2014 ${date}`;
+      const target = e.path.split("/").map((part) => encodeURIComponent(part).replace(/[()]/g, (c) => `%${c.charCodeAt(0).toString(16)}`)).join("/");
+      return `- [${e.title || "Untitled"}](${target}) \u2014 ${date}`;
     };
     if (projects.size > 0) {
       lines.push("## Projects", "");
@@ -700,7 +732,12 @@ ${sharedBlock}`;
     const files = /* @__PURE__ */ new Map();
     const fileMeta = /* @__PURE__ */ new Map();
     emit({ phase: "indexing", message: "Indexing conversations\u2026" });
-    await indexConversations(session, index, { includeArchived, includeProjects }, throttle, emit, signal);
+    try {
+      await indexConversations(session, index, { includeArchived, includeProjects }, throttle, emit, signal);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      emit({ phase: "error", message: `Incomplete index: ${error.message}` });
+    }
     const toDownload = selectConversationsToDownload(index, { conversationIds, skipIds });
     emit({
       phase: "downloading",
@@ -758,8 +795,11 @@ ${sharedBlock}`;
                 fileMeta.set(ref.fileId, meta);
                 convFiles.set(ref.fileId, downloaded.data);
                 convFileMeta.set(ref.fileId, meta);
+              } else {
+                emit({ phase: "error", message: `File unavailable: ${ref.fileId}`, conversationId: summary.id, fileId: ref.fileId });
               }
-            } catch {
+            } catch (error) {
+              emit({ phase: "error", message: `File failed: ${ref.fileId} \u2014 ${error.message}`, conversationId: summary.id, fileId: ref.fileId });
             }
           }
         }
@@ -794,14 +834,20 @@ ${sharedBlock}`;
     for (const archived of [false, ...opts.includeArchived ? [true] : []]) {
       let offset = 0;
       let hasMore = true;
+      const pageIds = /* @__PURE__ */ new Set();
       while (hasMore) {
         if (signal?.aborted) throw new Error("Export cancelled");
         await throttle.wait();
         const url = `${getApiBase()}/conversations?offset=${offset}&limit=${CONVERSATIONS_PER_PAGE}&order=updated&is_archived=${archived}`;
         const response = await fetchWithRetry(url, { headers: createHeaders(session) });
         const data = await response.json();
-        const items = data.items ?? [];
+        if (!Array.isArray(data.items) || data.items.some((item) => !item.id)) {
+          throw new Error("Unexpected conversations index response");
+        }
+        const items = data.items;
+        if (items.some((item) => pageIds.has(item.id))) throw new Error("Repeated conversation page; index changed or pagination failed");
         for (const item of items) {
+          pageIds.add(item.id);
           if (!seen.has(item.id)) {
             seen.add(item.id);
             index.push({ ...item, _archived: archived });
@@ -813,7 +859,8 @@ ${sharedBlock}`;
           current: index.length
         });
         offset += items.length;
-        hasMore = items.length === CONVERSATIONS_PER_PAGE;
+        hasMore = typeof data.has_more === "boolean" ? data.has_more : typeof data.total === "number" ? offset < data.total : items.length === CONVERSATIONS_PER_PAGE;
+        if (hasMore && !items.length) throw new Error("Empty conversation page before end of index");
       }
     }
     if (opts.includeProjects) {
@@ -834,10 +881,18 @@ ${sharedBlock}`;
                 _projectName: project.name,
                 _projectId: project.id
               });
+            } else {
+              const existing = index.find((summary) => summary.id === item.id);
+              if (existing) {
+                existing._projectName = project.name;
+                existing._projectId = project.id;
+              }
             }
           }
+          if (nextCursor && nextCursor === cursor) throw new Error(`Repeated project cursor: ${project.id}`);
+          if (nextCursor && !items.length) throw new Error(`Empty project conversation page before end: ${project.id}`);
           cursor = nextCursor;
-          hasMore = Boolean(nextCursor && items.length > 0);
+          hasMore = Boolean(nextCursor);
         }
       }
     }
@@ -848,17 +903,28 @@ ${sharedBlock}`;
     return response.json();
   }
   async function fetchProjects(session) {
-    const url = `${getApiBase()}/gizmos/snorlax/sidebar`;
-    const response = await fetchWithRetry(url, { headers: createHeaders(session) });
-    const data = await response.json();
-    const projects = [];
-    for (const item of data.items ?? []) {
-      const gizmo = item.gizmo ?? item;
-      if (gizmo?.id && gizmo?.display?.name) {
-        projects.push({ id: gizmo.id, name: gizmo.display.name });
+    const projects = /* @__PURE__ */ new Map();
+    const cursors = /* @__PURE__ */ new Set();
+    let cursor = null;
+    do {
+      const params = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      const response = await fetchWithRetry(`${getApiBase()}/gizmos/snorlax/sidebar${params}`, { headers: createHeaders(session) });
+      const data = await response.json();
+      if (!Array.isArray(data.items)) throw new Error("Unexpected projects index response");
+      for (const item of data.items) {
+        const gizmo = item.gizmo ?? item;
+        if (!gizmo?.id || !gizmo?.display?.name) throw new Error("Unexpected project entry");
+        projects.set(gizmo.id, { id: gizmo.id, name: gizmo.display.name });
       }
-    }
-    return projects;
+      cursor = data.next_cursor ?? data.cursor ?? null;
+      if (data.has_more === false) cursor = null;
+      if (data.has_more && !cursor) throw new Error("Project index has more entries without a cursor");
+      if (cursor) {
+        if (cursors.has(cursor)) throw new Error("Repeated projects index cursor");
+        cursors.add(cursor);
+      }
+    } while (cursor);
+    return [...projects.values()];
   }
   async function fetchProjectConversations(session, projectId, cursor) {
     const params = new URLSearchParams({ limit: "50" });
@@ -866,30 +932,34 @@ ${sharedBlock}`;
     const url = `${getApiBase()}/gizmos/${projectId}/conversations?${params}`;
     const response = await fetchWithRetry(url, { headers: createHeaders(session) });
     const data = await response.json();
+    if (!Array.isArray(data.items) || data.items.some((item) => !item.id)) throw new Error("Unexpected project conversations response");
+    const nextCursor = data.next_cursor ?? data.cursor ?? null;
+    if (data.has_more && !nextCursor) throw new Error("Project conversations have more entries without a cursor");
     return {
-      items: (data.items ?? []).map((item) => ({
+      items: data.items.map((item) => ({
         id: item.id,
         title: item.title,
         create_time: item.create_time,
         update_time: item.update_time
       })),
-      nextCursor: data.cursor ?? null
+      nextCursor: data.has_more === false ? null : nextCursor
     };
   }
   async function downloadFile(session, ref) {
-    const metaUrl = `${getApiBase()}/files/download/${ref.fileId}?conversation_id=${ref.conversationId}&inline=false`;
+    const sandbox = ref.metadata?.sandboxPath;
+    const metaUrl = typeof sandbox === "string" ? `${getApiBase()}/conversation/${encodeURIComponent(ref.conversationId)}/interpreter/download?${new URLSearchParams({ message_id: String(ref.metadata?.messageId ?? ""), sandbox_path: sandbox })}` : `${getApiBase()}/files/download/${encodeURIComponent(ref.fileId)}?conversation_id=${encodeURIComponent(ref.conversationId)}&inline=false`;
     const metaResponse = await fetchWithRetry(metaUrl, { headers: createHeaders(session) });
     const meta = await metaResponse.json();
     if (meta.status !== "success" || !meta.download_url) return null;
     const downloadUrl = new URL(meta.download_url, getApiBase());
     const apiOrigin = new URL(getApiBase()).origin;
     const headers = downloadUrl.origin === apiOrigin ? createHeaders(session) : {};
-    const fileResponse = await fetchWithRetry(meta.download_url, { headers });
+    const fileResponse = await fetchWithRetry(downloadUrl.href, { headers });
     const buffer = new Uint8Array(await fileResponse.arrayBuffer());
     return {
       data: buffer,
       contentType: fileResponse.headers.get("content-type") || "application/octet-stream",
-      fileName: meta.file_name
+      fileName: meta.file_name ?? (typeof ref.metadata?.fileName === "string" ? ref.metadata.fileName : void 0)
     };
   }
   async function fetchMemories(session) {
@@ -1013,8 +1083,11 @@ ${ci.about_model}
               contentType: downloaded.contentType,
               fileName: downloaded.fileName
             });
+          } else {
+            emit({ phase: "error", message: `File unavailable: ${ref.fileId}`, conversationId, fileId: ref.fileId });
           }
-        } catch {
+        } catch (error) {
+          emit({ phase: "error", message: `File failed: ${ref.fileId} \u2014 ${error.message}`, conversationId, fileId: ref.fileId });
         }
       }
     }

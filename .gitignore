@@ -5,3 +5,9 @@ dist/
 exports/
 .chatliberate/
 *.zip
+
+# agent harness state (local only)
+.pi/
+
+# separate project cloned inside this working tree (has its own .git)
+google-ultra/

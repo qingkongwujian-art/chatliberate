@@ -41,7 +41,7 @@ export function createHeaders(session: ChatGPTSession): Record<string, string> {
 }
 
 export async function fetchSessionFromPage(): Promise<ChatGPTSession> {
-  const response = await fetch('/api/auth/session', { credentials: 'include' });
+  const response = await fetch('/api/auth/session', { credentials: 'include', cache: 'no-store' });
   if (!response.ok) {
     throw new Error('Not logged in to ChatGPT. Open chatgpt.com and sign in first.');
   }
@@ -54,6 +54,7 @@ export async function fetchSessionFromPage(): Promise<ChatGPTSession> {
   return {
     accessToken: data.accessToken,
     accountId: accountId ?? data.account?.id,
+    reportedAccountId: data.account?.id,
     userId: data.user?.id,
     email: data.user?.email,
   };
@@ -84,7 +85,7 @@ export async function fetchWithRetry(
   retries = 5,
 ): Promise<Response> {
   for (let attempt = 0; attempt < retries; attempt++) {
-    const response = await fetch(url, options);
+    const response = await fetch(url, { ...options, cache: 'no-store' });
 
     if (response.status === 401 || response.status === 403) {
       const error = new Error(

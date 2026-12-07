@@ -21,7 +21,7 @@ test('markdownExportPath puts project chats under projects/', () => {
   };
   const info = markdownExportPath(conv);
   assert.match(info.path, /^markdown\/projects\/work-stuff\//);
-  assert.equal(info.filesRelPath, '../../files');
+  assert.equal(info.filesRelPath, '../../../files');
   assert.equal(info.projectName, 'Work Stuff');
 });
 
@@ -61,6 +61,7 @@ test('buildExportIndexMarkdown groups projects and links paths', () => {
   assert.match(md, /## Projects/);
   assert.match(md, /### Alpha/);
   assert.match(md, /\[Proj chat\]\(markdown\/projects\/alpha\//);
+  assert.match(md, /2024-01-01%20proj-chat%2011111111.md/);
   assert.match(md, /## Chats/);
   assert.match(md, /\[Inbox chat\]\(markdown\//);
 });

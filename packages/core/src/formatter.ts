@@ -85,7 +85,33 @@ export function extractFileReferences(conversation: Conversation): FileReference
     }
   }
 
-  return files;
+  // Generated downloads use sandbox links instead of /files identifiers.
+  for (const [nodeId, node] of Object.entries(mapping)) {
+    const content = node.message?.content;
+    const texts = [...(content?.parts ?? []).filter((p): p is string => typeof p === 'string'), content?.text ?? ''];
+    const links = [...new Set(texts.flatMap(text => [...text.matchAll(/sandbox:(\/mnt\/data\/[^)\s"'<>]+)/g)].map(match => match[0])))];
+    links.forEach((source, i) => {
+      const messageId = node.message?.id ?? node.id ?? nodeId;
+      const safe = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0,70);
+      let sandboxPath = source.slice('sandbox:'.length);
+      try { sandboxPath = decodeURIComponent(sandboxPath); } catch { /* keep original */ }
+      files.push({ fileId: `sandbox-${safe(conversationId)}-${safe(messageId)}-${i}`, conversationId, type: 'attachment',
+        metadata: { sandboxPath, messageId, source, fileName: sandboxPath.split('/').pop() } });
+    });
+  }
+
+  // Uploaded documents are often referenced only in message metadata.
+  for (const node of Object.values(mapping)) {
+    const attachments = node.message?.metadata?.attachments;
+    if (!Array.isArray(attachments)) continue;
+    for (const attachment of attachments) {
+      if (!attachment || typeof attachment !== 'object') continue;
+      const item = attachment as Record<string, unknown>;
+      if (typeof item.id !== 'string' || !item.id) continue;
+      files.push({ fileId: item.id, conversationId, type: 'attachment', metadata: item });
+    }
+  }
+  return [...new Map(files.map((ref) => [ref.fileId, ref])).values()];
 }
 
 // ChatGPT wraps some replies in container directives such as
@@ -544,7 +570,7 @@ export function markdownExportPath(
   if (projectName) {
     return {
       path: `markdown/projects/${slugifySegment(projectName)}/${fname}`,
-      filesRelPath: '../../files',
+      filesRelPath: '../../../files',
       projectName,
       archived: meta.archived,
     };
@@ -617,7 +643,8 @@ export function buildExportIndexMarkdown(
     const date = e.updateTime || e.createTime
       ? formatDate(e.updateTime ?? e.createTime).slice(0, 10)
       : 'unknown';
-    return `- [${e.title || 'Untitled'}](${e.path}) — ${date}`;
+    const target = e.path.split('/').map(part => encodeURIComponent(part).replace(/[()]/g, c => `%${c.charCodeAt(0).toString(16)}`)).join('/');
+    return `- [${e.title || 'Untitled'}](${target}) — ${date}`;
   };
 
   if (projects.size > 0) {

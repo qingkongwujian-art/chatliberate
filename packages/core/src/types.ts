@@ -1,6 +1,8 @@
 export interface ChatGPTSession {
   accessToken: string;
   accountId?: string;
+  /** Workspace reported by the session endpoint, independently of local selection. */
+  reportedAccountId?: string;
   userId?: string;
   email?: string;
 }
@@ -97,6 +99,7 @@ export interface ExportProgressEvent {
   current?: number;
   total?: number;
   conversationId?: string;
+  fileId?: string;
 }
 
 export interface ExportResult {
