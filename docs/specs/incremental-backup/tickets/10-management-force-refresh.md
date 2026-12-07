@@ -8,7 +8,7 @@
 
 **Blocked by:** 09-scheduled-backup-reports.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q19,Q21,Q22,Q25; T16,T17,T19
 
