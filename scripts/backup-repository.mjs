@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
-import { unzipSync } from 'fflate';
+import { unzipSync, zipSync } from 'fflate';
 import {
   extractFileReferences,
   memoriesToMarkdown,
@@ -10,6 +10,7 @@ import {
   conversationToMarkdown,
   markdownExportPath,
   buildExportIndexMarkdown,
+  toOpenAIExportFormat,
 } from '../packages/core/dist/index.js';
 
 export const SCHEMA_VERSION = 1;
@@ -84,6 +85,15 @@ function fileExtension(meta = {}) {
   const ext = meta.fileName ? path.extname(meta.fileName) : '';
   if (/^\.[a-zA-Z0-9]{1,16}$/.test(ext)) return ext;
   return ({ 'image/jpeg': '.jpeg', 'image/jpg': '.jpeg', 'image/png': '.png', 'image/gif': '.gif', 'image/webp': '.webp' })[meta.contentType?.split(';')[0].trim()] || '';
+}
+
+// Entry name of an attachment inside an export ZIP: `<fileId><ext>`. The
+// durable path is authoritative while it still names this exact file id;
+// otherwise the recorded fileName/contentType supplies a safe extension.
+function attachmentExportName(fileId, entry) {
+  const base = typeof entry?.path === 'string' ? path.posix.basename(entry.path.replace(/\\/g, '/')) : '';
+  if (new RegExp(`^${escapeRegExp(fileId)}(\\.[a-zA-Z0-9]{1,16})?$`).test(base)) return base;
+  return `${fileId}${fileExtension({ fileName: entry?.fileName, contentType: entry?.contentType })}`;
 }
 
 // Atomic replace in the target directory: write a temp sibling, flush it, then
@@ -2106,6 +2116,258 @@ export class BackupRepository {
     fs.mkdirSync(auxDir, { recursive: true });
     atomicWriteJson(stateFile, state);
     return { status, kind, error: sanitized };
+  }
+
+  /* ---------- offline ZIP export ---------- */
+
+  // Enumerate every durable scope of one account. Only directories whose
+  // workspace.json identity matches the requested account are returned; an
+  // unreadable or mismatched scope is never exported.
+  listScopes(email) {
+    if (typeof email !== 'string' || !email.trim()) throw new Error('Missing account identity');
+    const workspacesDir = resolveWithin(this.dir, 'accounts', accountKey(email), 'workspaces');
+    const ids = [];
+    for (const entry of safeReaddir(workspacesDir)) {
+      if (!entry.isDirectory() || !SAFE.test(entry.name)) continue;
+      try {
+        const stored = readJson(resolveWithin(workspacesDir, entry.name, 'workspace.json'));
+        if (stored && stored.workspaceId === entry.name
+          && String(stored.email ?? '').trim().toLowerCase() === email.trim().toLowerCase()) ids.push(entry.name);
+      } catch { /* a scope without readable identity is not exported */ }
+    }
+    ids.sort();
+    if (!ids.length) throw new Error('No repository scopes to export');
+    return ids;
+  }
+
+  // Offline export: one legacy-compatible ZIP per scope, built only from the
+  // durable repository. Scopes are never merged and no network request is made.
+  exportZip({ email, workspaceId } = {}) {
+    if (typeof email !== 'string' || !email.trim()) throw new Error('Missing account identity');
+    if (!fs.existsSync(resolveWithin(this.dir, 'schema.json'))) throw new Error('Repository is not initialized');
+    const ids = workspaceId === undefined || workspaceId === null ? this.listScopes(email) : [segment(workspaceId)];
+    const exportsDir = resolveWithin(this.root, 'exports');
+    fs.mkdirSync(exportsDir, { recursive: true });
+    return { exports: ids.map(id => this.exportScopeZip({ email: email.trim(), workspaceId: id, exportsDir })) };
+  }
+
+  exportScopeZip({ email, workspaceId, exportsDir }) {
+    const scope = this.scope(email, workspaceId);
+    const exportedAt = new Date().toISOString();
+    const entries = new Map();
+    const missing = [];
+    const corrupt = [];
+    const unverified = [];
+    const cloudMissing = [];
+    const conversations = [];
+    const convRoot = resolveWithin(scope.dir, 'conversations');
+    const files = this.readFiles(scope);
+
+    const add = (name, data) => {
+      if (!zipEntryNameSafe(name)) throw new Error('Unsafe export path');
+      entries.set(name, Buffer.isBuffer(data) ? data : Buffer.from(data));
+    };
+    // Conversation ids are unique, but two titles can still collide on the
+    // date+slug+id8 filename. Keep entries deterministic and unique.
+    const unique = (name) => {
+      if (!entries.has(name)) return name;
+      const stem = name.replace(/\.md$/i, '');
+      for (let i = 2; ; i += 1) {
+        const candidate = `${stem}-${i}.md`;
+        if (!entries.has(candidate)) return candidate;
+      }
+    };
+
+    // Read every raw snapshot and verify it against the recorded hash before it
+    // can become part of the export. Invalid or missing bytes are reported and
+    // omitted, never silently claimed as exported.
+    const ids = safeReaddir(convRoot)
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && SAFE.test(entry.name))
+      .map(entry => entry.name)
+      .sort();
+    for (const id of ids) {
+      let rawBytes;
+      try { rawBytes = fs.readFileSync(resolveWithin(convRoot, id, 'raw.json')); }
+      catch { missing.push({ kind: 'conversation', id, reason: 'raw-missing' }); continue; }
+      let raw;
+      try { raw = JSON.parse(rawBytes.toString('utf8').replace(/^\uFEFF/, '')); }
+      catch { corrupt.push({ kind: 'conversation', id, reason: 'raw-invalid' }); continue; }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !raw.mapping || typeof raw.mapping !== 'object'
+        || (raw.conversation_id ?? raw.id) !== id) {
+        corrupt.push({ kind: 'conversation', id, reason: 'raw-invalid' });
+        continue;
+      }
+      const meta = this.readMetaInScope(scope, id);
+      const expected = typeof meta?.snapshot?.sha256 === 'string' ? meta.snapshot.sha256 : null;
+      const digest = sha256(rawBytes);
+      const snapshotValid = meta?.snapshot?.valid === true && expected !== null;
+      if (snapshotValid && digest !== expected) { corrupt.push({ kind: 'conversation', id, reason: 'raw-hash-mismatch' }); continue; }
+      if (!snapshotValid) unverified.push({ kind: 'conversation', id, reason: meta ? 'snapshot-unverified' : 'metadata-missing' });
+      if (meta?.cloudMissing !== null && meta?.cloudMissing !== undefined) cloudMissing.push(id);
+      conversations.push({ id, raw, meta, digest });
+    }
+
+    // Only attachments referenced by an exported conversation are candidates;
+    // each byte is re-read and re-hashed against the durable metadata.
+    const includedFiles = new Map();
+    const referenced = new Set();
+    for (const conversation of conversations) {
+      let refs = [];
+      try { refs = extractFileReferences(conversation.raw) ?? []; } catch { refs = []; }
+      conversation.refs = refs.filter(ref => ref && typeof ref.fileId === 'string' && SAFE.test(ref.fileId));
+      for (const ref of conversation.refs) referenced.add(ref.fileId);
+    }
+    const readVerified = (entry) => {
+      if (!entry || typeof entry.path !== 'string' || typeof entry.sha256 !== 'string' || !Number.isInteger(entry.bytes)) return null;
+      let file;
+      try { file = resolveWithin(scope.dir, entry.path); } catch { return null; }
+      let data;
+      try { data = fs.readFileSync(file); } catch { return null; }
+      return data.length === entry.bytes && sha256(data) === entry.sha256 ? data : null;
+    };
+    for (const fileId of [...referenced].sort()) {
+      const entry = files[fileId];
+      if (!entry) { missing.push({ kind: 'attachment', id: fileId, reason: 'not-in-repository' }); continue; }
+      const state = this.fileState(scope.dir, entry);
+      if (state === 'valid' || state === 'unverified') {
+        const data = readVerified(entry);
+        if (!data) { corrupt.push({ kind: 'attachment', id: fileId, reason: 'hash-or-size-mismatch' }); continue; }
+        if (state === 'unverified') unverified.push({ kind: 'attachment', id: fileId, reason: 'provenance-unverified' });
+        const name = attachmentExportName(fileId, entry);
+        includedFiles.set(fileId, name);
+        add(`files/${name}`, data);
+      } else if (state === 'corrupt') corrupt.push({ kind: 'attachment', id: fileId, reason: 'hash-or-size-mismatch' });
+      else if (state === 'failed') missing.push({ kind: 'attachment', id: fileId, reason: 'download-failed' });
+      else missing.push({ kind: 'attachment', id: fileId, reason: 'file-missing' });
+    }
+
+    // Markdown is re-derived from the durable raw so all branches are kept and
+    // every relative link targets a file this ZIP actually contains. Image
+    // links whose bytes are missing become explicit text instead of dangling.
+    const fileExtMap = new Map();
+    for (const [fileId, name] of includedFiles) {
+      const ext = path.posix.extname(name);
+      if (/^\.[a-zA-Z0-9]{1,16}$/.test(ext)) fileExtMap.set(fileId, ext);
+    }
+    const indexEntries = [];
+    for (const conversation of conversations) {
+      const { raw, meta } = conversation;
+      const listing = meta?.listing && typeof meta.listing === 'object' ? meta.listing : {};
+      const projectName = typeof listing.projectName === 'string' && listing.projectName ? listing.projectName : undefined;
+      const archived = listing.archived === true || raw.is_archived === true;
+      const pathInfo = markdownExportPath(raw, { projectName, archived });
+      let content;
+      try {
+        content = conversationToMarkdown(raw, {
+          includeAllBranches: true,
+          fileExtMap,
+          filesRelPath: pathInfo.filesRelPath,
+          projectName: pathInfo.projectName,
+        });
+      } catch {
+        corrupt.push({ kind: 'markdown', id: conversation.id, reason: 'markdown-derivation-failed' });
+        continue;
+      }
+      const links = [];
+      for (const ref of conversation.refs) {
+        const name = includedFiles.get(ref.fileId);
+        if (!name) {
+          content = content.split(`![image](${pathInfo.filesRelPath}/${ref.fileId})`)
+            .join(`*[image ${ref.fileId} unavailable in this offline export]*`);
+          continue;
+        }
+        const local = path.posix.relative(path.posix.dirname(pathInfo.path), `files/${name}`);
+        // Sandbox download links (`sandbox:/mnt/data/x.csv`) cannot resolve from
+        // a ZIP; point them at the exported attachment instead.
+        const sandboxPath = typeof ref.metadata?.sandboxPath === 'string' ? ref.metadata.sandboxPath : null;
+        if (sandboxPath) content = content.split(`sandbox:${sandboxPath}`).join(local);
+        const label = String(ref.metadata?.name ?? ref.metadata?.fileName ?? ref.fileId).replace(/[\[\]]/g, '_');
+        links.push(`- [${label}](${local})`);
+      }
+      if (links.length) content += `\n\n## Attachments\n\n${links.join('\n')}\n`;
+      const target = unique(pathInfo.path);
+      add(target, content);
+      indexEntries.push({
+        title: raw.title ?? listing.title ?? 'Untitled',
+        id: conversation.id,
+        path: target,
+        createTime: raw.create_time ?? meta?.createTime ?? null,
+        updateTime: raw.update_time ?? listing.updateTime ?? null,
+        projectName: pathInfo.projectName,
+        archived: pathInfo.archived === true,
+      });
+    }
+
+    add('conversations.json', JSON.stringify(toOpenAIExportFormat(conversations.map(conversation => conversation.raw)), null, 2));
+    const projectCount = new Set(indexEntries.map(entry => entry.projectName).filter(Boolean)).size;
+    add('INDEX.md', buildExportIndexMarkdown(indexEntries, {
+      exportedAt,
+      conversationCount: indexEntries.length,
+      projectCount,
+    }));
+
+    // Auxiliary data is copied only when both JSON and Markdown are readable;
+    // an acquisition that claimed success without files is a reported gap.
+    const auxiliary = {};
+    const auxDir = resolveWithin(scope.dir, 'auxiliary');
+    const auxState = readAuxiliaryState(resolveWithin(auxDir, 'state.json'));
+    for (const [kind, names] of Object.entries(AUXILIARY_FILES)) {
+      const jsonFile = resolveWithin(auxDir, names.json);
+      const markdownFile = resolveWithin(auxDir, names.markdown);
+      let included = false;
+      if (fs.existsSync(jsonFile) && fs.existsSync(markdownFile)) {
+        try {
+          const jsonBytes = fs.readFileSync(jsonFile);
+          const markdownBytes = fs.readFileSync(markdownFile);
+          JSON.parse(jsonBytes.toString('utf8').replace(/^\uFEFF/, ''));
+          if (markdownBytes.length) {
+            add(names.json, jsonBytes);
+            add(names.markdown, markdownBytes);
+            included = true;
+          }
+        } catch { /* unreadable auxiliary data is reported, never invented */ }
+      }
+      if (!included && auxState[kind]?.status === 'updated') missing.push({ kind: 'auxiliary', id: kind, reason: 'auxiliary-files-missing' });
+      auxiliary[kind] = { status: auxState[kind]?.status ?? 'not-run', included };
+    }
+
+    const state = missing.length || corrupt.length || unverified.length ? 'partial' : 'complete';
+    const manifest = {
+      schemaVersion: SCHEMA_VERSION,
+      kind: 'chatliberate-offline-export',
+      generatedBy: 'chatliberate',
+      exportedAt,
+      scope: { email: scope.email, workspaceId: scope.workspaceId },
+      state,
+      conversations: conversations.length,
+      files: includedFiles.size,
+      cloudMissing,
+      missing,
+      corrupt,
+      unverified,
+      auxiliary,
+    };
+    add('manifest.json', JSON.stringify(manifest, null, 2));
+
+    // Sorted entry names plus one shared mtime keep the archive byte-stable for
+    // identical content; nothing about the ZIP depends on filesystem order.
+    const zippable = {};
+    for (const name of [...entries.keys()].sort()) zippable[name] = [entries.get(name), { mtime: exportedAt }];
+    const zipBytes = Buffer.from(zipSync(zippable, { level: 6 }));
+    const filename = `chatliberate-${scope.workspaceId}-${exportedAt.replace(/[:.]/g, '-')}.zip`;
+    if (!/^[A-Za-z0-9._-]{1,200}$/.test(filename)) throw new Error('Unsafe export filename');
+    const outPath = resolveWithin(exportsDir, filename);
+    atomicWrite(outPath, zipBytes);
+    return {
+      workspaceId: scope.workspaceId,
+      path: outPath,
+      state,
+      conversations: conversations.length,
+      files: includedFiles.size,
+      missing: missing.length,
+      cloudMissing: cloudMissing.length,
+      bytes: zipBytes.length,
+    };
   }
 
   writeReport(runId, report) {

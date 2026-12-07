@@ -124,6 +124,13 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
           return native('diagnostics',{report:{...reply.result,checkedAt:new Date().toISOString(),alarms:await chrome.alarms.getAll()}});
         } finally {await chrome.tabs.remove(tab.id).catch(()=>{});}
       }
+      if(message.op==='export'){
+        // Offline repository export: never opens a chat tab and never fetches.
+        if(running)throw new Error('Wait for the active backup before exporting');
+        const c=await native('config');
+        if(!c.expectedEmail)throw new Error('Bind the intended account first');
+        return native('repo-export-zip',{email:c.expectedEmail,...(message.workspaceId?{workspaceId:message.workspaceId}:{})});
+      }
       if(message.op==='run') return runBackup();
       if(message.op==='catchup') {
         await chrome.storage.local.set({lastAttempt:0});

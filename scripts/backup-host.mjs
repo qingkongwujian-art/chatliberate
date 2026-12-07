@@ -272,6 +272,23 @@ export class BackupHost {
         this.releaseLock();
       }
     }
+    if (m.op === 'repo-export-zip') {
+      // Explicit on-demand export only: reads the durable repository and makes
+      // no network request. A running backup would expose half-committed state.
+      if (this.runDir || this.repoRun) throw new Error('Backup is already running');
+      const c = json(this.configFile);
+      if (!c.expectedEmail || typeof m.email !== 'string' || c.expectedEmail.trim().toLowerCase() !== m.email.trim().toLowerCase()) throw new Error('Wrong account or account not bound');
+      const workspaceId = m.workspaceId === undefined || m.workspaceId === null ? undefined : segment(m.workspaceId);
+      this.acquireLock();
+      try {
+        const repository = new BackupRepository(this.root, this.repositoryOptions());
+        const result = repository.exportZip({ email: m.email.trim(), workspaceId });
+        this.log('repository-exported', { scopes: result.exports.length, bytes: result.exports.reduce((total, item) => total + item.bytes, 0) });
+        return result;
+      } finally {
+        this.releaseLock();
+      }
+    }
     if (m.op === 'progress' && this.repoRun) {
       // Structural progress only: no titles, chat text, tokens or URLs.
       this.status('running', { runId: this.repoRun.runId, phase: m.phase, current: m.current ?? null, total: m.total ?? null });
