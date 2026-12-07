@@ -8,7 +8,7 @@
 
 **Blocked by:** 04-incremental-conversations.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q12,Q13,Q15; T06,T10,T11
 
