@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { unzipSync } from 'fflate';
-import { extractFileReferences } from '../packages/core/dist/index.js';
+import { extractFileReferences, memoriesToMarkdown, customInstructionsToMarkdown } from '../packages/core/dist/index.js';
 
 export const SCHEMA_VERSION = 1;
 const SAFE = /^[a-zA-Z0-9_-]{1,180}$/;
@@ -124,6 +124,78 @@ function listingHash(listing) {
     listing.projectId ?? null,
     listing.projectName ?? null,
   ])).digest('hex');
+}
+
+// Deterministic JSON: object keys sorted recursively, array order preserved.
+// Used for auxiliary hashes so key order from the API never causes a rewrite.
+export function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) {
+    return `[${value.map(item => (item === undefined || typeof item === 'function' || typeof item === 'symbol') ? 'null' : stableStringify(item)).join(',')}]`;
+  }
+  const keys = Object.keys(value)
+    .filter(key => value[key] !== undefined && typeof value[key] !== 'function' && typeof value[key] !== 'symbol')
+    .sort();
+  return `{${keys.map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
+}
+
+export function canonicalHash(value) {
+  return sha256(Buffer.from(stableStringify(value), 'utf8'));
+}
+
+const AUXILIARY_FILES = {
+  memory: { json: 'memory.json', markdown: 'memory.md' },
+  customInstructions: { json: 'custom-instructions.json', markdown: 'custom-instructions.md' },
+};
+const AUXILIARY_STATUSES = new Set(['updated', 'unchanged', 'unsupported', 'failed']);
+const AUXILIARY_ERROR_LIMIT = 400;
+
+// Auxiliary errors are logged and persisted: strip credentials, signed URLs and
+// authorization values before they can reach state.json, reports or logs.
+function sanitizeAuxiliaryError(value) {
+  let text = typeof value === 'string'
+    ? value
+    : (value && typeof value === 'object' && typeof value.message === 'string' ? value.message : String(value ?? ''));
+  text = text.replace(/\b(?:https?|wss?):\/\/\S+/gi, '[url]');
+  text = text.replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]');
+  text = text.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/g, '[redacted]');
+  text = text.replace(/\b(?:sk|tok|pk|key|secret)[-_][A-Za-z0-9_-]{6,}\b/gi, '[redacted]');
+  text = text.replace(/\b([A-Za-z_]*(?:token|key|secret|signature|sig|auth|password|session)[A-Za-z_]*)=([^\s&,;]+)/gi, '$1=[redacted]');
+  text = text.replace(/\b\S*(?:token|secret|password|api[_-]?key)\S*/gi, '[redacted]');
+  text = text.replace(/\b[A-Za-z0-9_-]{32,}\b/g, '[redacted]');
+  text = text.replace(/\s+/g, ' ').trim();
+  return text.slice(0, AUXILIARY_ERROR_LIMIT);
+}
+
+function emptyAuxiliaryState() {
+  const state = { schemaVersion: 1 };
+  for (const kind of Object.keys(AUXILIARY_FILES)) state[kind] = { status: 'not-run', hash: null, bytes: null, at: null };
+  return state;
+}
+
+function readAuxiliaryState(file) {
+  const state = emptyAuxiliaryState();
+  if (!fs.existsSync(file)) return state;
+  try {
+    const stored = readJson(file);
+    if (!stored || typeof stored !== 'object') return state;
+    for (const kind of Object.keys(AUXILIARY_FILES)) {
+      const entry = stored[kind];
+      if (!entry || typeof entry !== 'object') continue;
+      state[kind] = {
+        status: typeof entry.status === 'string' ? entry.status : 'not-run',
+        hash: typeof entry.hash === 'string' ? entry.hash : null,
+        bytes: Number.isInteger(entry.bytes) ? entry.bytes : null,
+        at: typeof entry.at === 'string' ? entry.at : null,
+      };
+      if (typeof entry.error === 'string') state[kind].error = entry.error;
+    }
+    return state;
+  } catch {
+    // A corrupt state file is rebuilt from the next valid auxiliary write; the
+    // content files are never touched by this fallback.
+    return state;
+  }
 }
 
 export class BackupRepository {
@@ -1458,6 +1530,84 @@ export class BackupRepository {
     atomicWriteJson(quarantineFile, quarantineEntries);
     atomicWriteJson(ledgerFile, ledger);
     return report;
+  }
+
+  // Persist Memory / Custom Instructions. The JSON and Markdown files carry the
+  // content; state.json only records status, canonical hash, size and time.
+  writeAuxiliary({ email, workspaceId, kind, status, data, sha256: expectedSha, error } = {}) {
+    if (!Object.prototype.hasOwnProperty.call(AUXILIARY_FILES, kind)) throw new Error('Invalid auxiliary kind');
+    if (!AUXILIARY_STATUSES.has(status)) throw new Error('Invalid auxiliary status');
+    const scope = this.scope(email, workspaceId);
+    const auxDir = resolveWithin(scope.dir, 'auxiliary');
+    const stateFile = resolveWithin(auxDir, 'state.json');
+    const files = AUXILIARY_FILES[kind];
+    const jsonFile = resolveWithin(auxDir, files.json);
+    const markdownFile = resolveWithin(auxDir, files.markdown);
+    const jsonPath = `auxiliary/${files.json}`;
+    const markdownPath = `auxiliary/${files.markdown}`;
+    const state = readAuxiliaryState(stateFile);
+    const previous = state[kind];
+    const at = new Date().toISOString();
+
+    if (status === 'updated') {
+      if (data === undefined || data === null) throw new Error('Missing auxiliary data');
+      if (kind === 'memory' ? !Array.isArray(data) : (typeof data !== 'object' || Array.isArray(data))) throw new Error('Invalid auxiliary data');
+      const canonical = stableStringify(data);
+      const hash = canonicalHash(data);
+      if (expectedSha !== undefined) {
+        if (typeof expectedSha !== 'string' || !expectedSha.trim()) throw new Error('Invalid auxiliary hash');
+        if (expectedSha.trim().toLowerCase() !== hash) throw new Error('Auxiliary hash mismatch');
+      }
+      const bytes = Buffer.byteLength(canonical, 'utf8');
+      if (previous.hash === hash && fs.existsSync(jsonFile) && fs.existsSync(markdownFile)) {
+        return { status: 'unchanged', kind, hash, bytes, path: jsonPath, markdownPath };
+      }
+      // Validate everything before creating or replacing any file.
+      const parsed = JSON.parse(canonical);
+      if (kind === 'memory' ? !Array.isArray(parsed) : (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('Invalid auxiliary data');
+      const markdown = kind === 'memory' ? memoriesToMarkdown(data) : customInstructionsToMarkdown(data);
+      if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('Auxiliary markdown is empty');
+      fs.mkdirSync(auxDir, { recursive: true });
+      atomicWrite(jsonFile, Buffer.from(canonical, 'utf8'));
+      atomicWrite(markdownFile, markdown);
+      // Read back what was persisted: a partial write must never be reported as success.
+      JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+      if (!fs.readFileSync(markdownFile, 'utf8').trim()) throw new Error('Auxiliary markdown is empty');
+      state[kind] = { status: 'updated', hash, bytes, at };
+      atomicWriteJson(stateFile, state);
+      return { status: 'updated', kind, hash, bytes, path: jsonPath, markdownPath };
+    }
+
+    if (status === 'unchanged') {
+      let hash = typeof previous.hash === 'string' ? previous.hash : null;
+      if (expectedSha !== undefined) {
+        if (typeof expectedSha !== 'string' || !expectedSha.trim()) throw new Error('Invalid auxiliary hash');
+        if (hash && expectedSha.trim().toLowerCase() !== hash) throw new Error('Auxiliary hash mismatch');
+        hash = hash ?? expectedSha.trim().toLowerCase();
+      }
+      if (data !== undefined && data !== null) {
+        const dataHash = canonicalHash(data);
+        if (hash && hash !== dataHash) throw new Error('Auxiliary unchanged content mismatch');
+        hash = hash ?? dataHash;
+      }
+      if (!hash) throw new Error('Missing auxiliary data');
+      // No writes: the previous JSON/Markdown and state keep their bytes and mtimes.
+      return { status: 'unchanged', kind, hash };
+    }
+
+    // unsupported / failed: keep the last good JSON and Markdown untouched,
+    // record the sanitized reason and leave the old hash in place.
+    const sanitized = sanitizeAuxiliaryError(error ?? status);
+    state[kind] = {
+      status,
+      hash: typeof previous.hash === 'string' ? previous.hash : null,
+      bytes: Number.isInteger(previous.bytes) ? previous.bytes : null,
+      at,
+      error: sanitized,
+    };
+    fs.mkdirSync(auxDir, { recursive: true });
+    atomicWriteJson(stateFile, state);
+    return { status, kind, error: sanitized };
   }
 
   writeReport(runId, report) {
