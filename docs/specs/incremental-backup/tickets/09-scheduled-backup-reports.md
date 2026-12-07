@@ -8,7 +8,7 @@
 
 **Blocked by:** 08-engine-acceptance.md
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 **Traceability:** Q20,Q25,Q28,Q29; T15,T16,T19
 
