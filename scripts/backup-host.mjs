@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { extractFileReferences, countBranches, toMarkdownExportLayout, toOpenAIExportFormat } from '../packages/core/dist/index.js';
+import { BackupRepository, SCHEMA_VERSION } from './backup-repository.mjs';
 
 import {scheduleTimes,dueSlot} from '../apps/backup-extension/schedule.js';
 
@@ -18,6 +19,11 @@ function segment(value) {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,180}$/.test(value)) throw new Error('Unsafe or missing identifier');
   return value;
 }
+function safeJoin(base, ...parts) {
+  const target = path.resolve(base, ...parts);
+  if (!target.startsWith(path.resolve(base) + path.sep)) throw new Error('Unsafe repository path');
+  return target;
+}
 function fileExtension(meta = {}) {
   const ext = meta.fileName ? path.extname(meta.fileName) : '';
   if (/^\.[a-zA-Z0-9]{1,16}$/.test(ext)) return ext;
@@ -30,7 +36,30 @@ export class BackupHost {
     this.configFile = path.join(root, 'config.json');
     if (!fs.existsSync(this.configFile)) writeJson(this.configFile, { expectedEmail: null, times:[{hour:12,minute:30},{hour:18,minute:0}], enabled: true });
     this.workspaces = new Map();
+    this.repository = undefined;
+    this.repoRun = undefined;
     this.statusFile = path.join(root, 'status.json');
+  }
+  acquireLock() {
+    const lockFile = path.join(this.root, 'backup.lock');
+    try { this.lock = fs.openSync(lockFile, 'wx'); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      const pid = Number(fs.readFileSync(lockFile, 'utf8'));
+      let alive = true;
+      try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH' || !pid) alive = false; }
+      if (alive) throw new Error('Another backup process is running');
+      fs.unlinkSync(lockFile);
+      this.lock = fs.openSync(lockFile, 'wx');
+    }
+    fs.writeFileSync(this.lock, String(process.pid));
+  }
+  releaseLock() {
+    if (this.lock !== undefined) {
+      try { fs.closeSync(this.lock); } catch { /* already closed */ }
+      this.lock = undefined;
+      fs.rmSync(path.join(this.root, 'backup.lock'), { force: true });
+    }
   }
   config() {
     return { ...json(this.configFile), times:scheduleTimes(json(this.configFile)), root: this.root, status: fs.existsSync(this.statusFile) ? json(this.statusFile) : { state: 'not-started' } };
@@ -61,23 +90,12 @@ export class BackupHost {
       return this.config();
     }
     if (m.op === 'begin') {
-      if (this.runDir) throw new Error('Backup is already running');
+      if (this.runDir || this.repoRun) throw new Error('Backup is already running');
       const c = json(this.configFile);
       if (!c.expectedEmail || c.expectedEmail.toLowerCase() !== m.email?.toLowerCase()) throw new Error('Wrong account or account not bound');
       if (!Array.isArray(m.accounts) || !m.accounts.length || new Set(m.accounts.map(a => a.id)).size !== m.accounts.length) throw new Error('Workspace discovery is incomplete');
       m.accounts.forEach(a => segment(a.id));
-      const lockFile = path.join(this.root, 'backup.lock');
-      try { this.lock = fs.openSync(lockFile, 'wx'); }
-      catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        const pid = Number(fs.readFileSync(lockFile, 'utf8'));
-        let alive = true;
-        try { process.kill(pid, 0); } catch (e) { if (e.code === 'ESRCH' || !pid) alive = false; }
-        if (alive) throw new Error('Another backup process is running');
-        fs.unlinkSync(lockFile);
-        this.lock = fs.openSync(lockFile, 'wx');
-      }
-      fs.writeFileSync(this.lock, String(process.pid));
+      this.acquireLock();
       this.runDir = path.join(this.root, 'runs', `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`);
       fs.mkdirSync(this.runDir, { recursive: true });
       this.accounts = m.accounts;
@@ -92,7 +110,7 @@ export class BackupHost {
       return { runDir: this.runDir };
     }
     if (m.op === 'run-error') {
-      if (this.runDir) this.abort(m.reason);
+      if (this.runDir || this.repoRun) this.abort(m.reason);
       else { this.status('failed', { problem:m.reason }); this.log('failed-before-export'); }
       return { state:'failed' };
     }
@@ -107,6 +125,112 @@ export class BackupHost {
     if(m.op==='diagnostics'){
       writeJson(path.join(this.root,'setup','workspace-diagnostics.json'),m.report);
       return this.config();
+    }
+    if (m.op === 'repo-begin') {
+      if (this.runDir || this.repoRun) throw new Error('Backup is already running');
+      const c = json(this.configFile);
+      if (!c.expectedEmail || typeof m.email !== 'string' || c.expectedEmail.trim().toLowerCase() !== m.email.trim().toLowerCase()) throw new Error('Wrong account or account not bound');
+      if (!Array.isArray(m.accounts) || !m.accounts.length || new Set(m.accounts.map(a => a.id)).size !== m.accounts.length) throw new Error('Workspace discovery is incomplete');
+      m.accounts.forEach(a => segment(a.id));
+      this.acquireLock();
+      try {
+        this.repository = new BackupRepository(this.root);
+        this.repository.ensure();
+        const scopes = new Map();
+        for (const account of m.accounts) scopes.set(account.id, this.repository.openScope({ email: m.email, workspaceId: account.id, name: account.name }));
+        const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
+        this.repoRun = {
+          runId,
+          email: m.email.trim(),
+          accounts: m.accounts,
+          trigger: typeof m.trigger === 'string' ? m.trigger : 'manual',
+          options: m.options ?? {},
+          routing: m.routing,
+          startedAt: new Date().toISOString(),
+          scopes,
+          finished: new Set(),
+          transfers: new Map(),
+          workspaceErrors: new Map(),
+        };
+        this.status('running', { runId, phase: 'repository' });
+        this.log('repository-started', { runId, workspaceCount: m.accounts.length });
+        return { runId, repositoryRoot: this.repository.dir, scopes: [...scopes.keys()].map(workspaceId => ({ workspaceId })) };
+      } catch (error) {
+        this.releaseLock();
+        this.repository = undefined;
+        this.repoRun = undefined;
+        throw error;
+      }
+    }
+    if (m.op === 'inventory') {
+      const c = json(this.configFile);
+      if (!c.expectedEmail || typeof m.email !== 'string' || c.expectedEmail.trim().toLowerCase() !== m.email.trim().toLowerCase()) throw new Error('Wrong account or account not bound');
+      const workspaceId = segment(m.workspaceId);
+      if (!this.repository) {
+        if (this.runDir || this.repoRun) throw new Error('Backup is already running');
+        this.repository = new BackupRepository(this.root);
+        if (!fs.existsSync(path.join(this.repository.dir, 'schema.json'))) throw new Error('Repository is not initialized');
+      }
+      return this.repository.inventory({ email: m.email, workspaceId, offset: m.offset ?? 0, limit: m.limit ?? 200 });
+    }
+    if (m.op === 'chunk' && this.repoRun) return this.repoChunk(m);
+    if (m.op === 'conversation-commit' && this.repoRun) {
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      if (!run.scopes.has(workspaceId) || run.finished.has(workspaceId)) throw new Error('Workspace is not writable');
+      const id = segment(m.id);
+      const scopeDir = run.scopes.get(workspaceId).dir;
+      const part = safeJoin(scopeDir, 'conversations', id, '.raw.part');
+      if (!fs.existsSync(part)) throw new Error('Transfer is incomplete');
+      const buffer = fs.readFileSync(part);
+      const item = this.repository.commitConversation({ email: run.email, workspaceId, id, summary: m.summary ?? {}, sha256: m.sha256, bytes: m.bytes, buffer });
+      fs.rmSync(part, { force: true });
+      run.transfers.delete(`${workspaceId}:conversation:${id}`);
+      return { ok: true, item };
+    }
+    if (m.op === 'workspace-finish' && this.repoRun) {
+      const run = this.repoRun;
+      const workspaceId = segment(m.workspaceId);
+      if (!run.scopes.has(workspaceId)) throw new Error('Unexpected workspace');
+      if (run.finished.has(workspaceId)) throw new Error('Workspace already finished');
+      if ([...run.transfers.keys()].some(key => key.startsWith(`${workspaceId}:`))) throw new Error('Workspace has incomplete transfers');
+      if (!Array.isArray(m.errors)) throw new Error('Missing errors');
+      run.finished.add(workspaceId);
+      run.workspaceErrors.set(workspaceId, m.errors);
+      const conversationCount = this.repository.conversationCount(run.email, workspaceId);
+      const state = m.errors.length ? 'partial' : 'complete';
+      return { ok: true, state, conversationCount };
+    }
+    if (m.op === 'run-finish' && this.repoRun) {
+      const run = this.repoRun;
+      if (run.accounts.some(a => !run.finished.has(a.id))) throw new Error('Not all workspaces were finished');
+      const finishedAt = new Date().toISOString();
+      const scopes = run.accounts.map(a => {
+        const errors = run.workspaceErrors.get(a.id) ?? [];
+        return { workspaceId: a.id, state: errors.length ? 'partial' : 'complete', errors, conversationCount: this.repository.conversationCount(run.email, a.id) };
+      });
+      const state = scopes.every(s => s.state === 'complete') ? 'complete' : 'partial';
+      const reportPath = this.repository.writeReport(run.runId, { schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state, scopes });
+      const details = {
+        runId: run.runId,
+        reportPath,
+        repositoryRoot: this.repository.dir,
+        phase: state,
+        current: scopes.reduce((n, s) => n + s.conversationCount, 0),
+        problem: state === 'complete' ? null : 'Some scopes did not complete; see the repository report',
+      };
+      if (state === 'complete') {
+        details.lastSuccessAt = finishedAt;
+        details.lastSuccessSlot = dueSlot(new Date(run.startedAt), json(this.configFile));
+        writeJson(path.join(this.root, 'latest-success.json'), { runId: run.runId, reportPath, repositoryRoot: this.repository.dir, finishedAt });
+      }
+      this.status(state, details);
+      this.log('repository-finished', { runId: run.runId, state });
+      const fullRange = run.options.forceCurrent !== true;
+      this.releaseLock();
+      this.repository = undefined;
+      this.repoRun = undefined;
+      return { state, reportPath, fullRange };
     }
     if (!this.runDir) throw new Error('No active backup');
     if (m.op === 'workspace') {
@@ -231,15 +355,60 @@ export class BackupHost {
     }
     throw new Error('Unknown operation');
   }
-  release() {
-    if (this.lock !== undefined) {
-      fs.closeSync(this.lock); this.lock = undefined;
-      fs.rmSync(path.join(this.root,'backup.lock'), { force:true });
+  repoChunk(m) {
+    const run = this.repoRun;
+    const workspaceId = segment(m.workspaceId);
+    if (!run.scopes.has(workspaceId) || run.finished.has(workspaceId)) throw new Error('Workspace is not writable');
+    const id = segment(m.id);
+    if (!['conversation', 'file'].includes(m.kind) || typeof m.data !== 'string' || !/^[A-Za-z0-9+/]*={0,2}$/.test(m.data)) throw new Error('Invalid transfer');
+    const scopeDir = run.scopes.get(workspaceId).dir;
+    const key = `${workspaceId}:${m.kind}:${id}`;
+    const offset = run.transfers.get(key) ?? 0;
+    if (m.offset !== offset) throw new Error('Transfer offset mismatch');
+    const data = Buffer.from(m.data, 'base64');
+    const temp = m.kind === 'conversation'
+      ? safeJoin(scopeDir, 'conversations', id, '.raw.part')
+      : safeJoin(scopeDir, 'files', `.${id}.part`);
+    if (offset === 0) {
+      fs.mkdirSync(path.dirname(temp), { recursive: true });
+      fs.writeFileSync(temp, data);
+    } else fs.appendFileSync(temp, data);
+    run.transfers.set(key, offset + data.length);
+    if (!m.last) return { ok: true };
+    if (m.kind === 'file') {
+      const buffer = fs.readFileSync(temp);
+      const entry = this.repository.commitFile({ email: run.email, workspaceId, id, buffer, meta: m.meta ?? {} });
+      fs.rmSync(temp, { force: true });
+      run.transfers.delete(key);
+      return { ok: true, file: entry };
     }
+    return { ok: true };
+  }
+  release() {
+    this.releaseLock();
     this.runDir = undefined;
     this.workspaces.clear();
   }
   abort(reason) {
+    if (this.repoRun) {
+      const run = this.repoRun;
+      const finishedAt = new Date().toISOString();
+      try {
+        const repository = this.repository ?? new BackupRepository(this.root);
+        const reportPath = repository.writeReport(run.runId, {
+          schemaVersion: SCHEMA_VERSION, runId: run.runId, trigger: run.trigger, startedAt: run.startedAt, finishedAt, state: 'failed',
+          scopes: run.accounts.map(a => ({ workspaceId: a.id, state: 'failed', errors: [{ category: 'unknown', message: String(reason ?? 'Backup failed').slice(0, 300) }] })),
+        });
+        this.status('failed', { runId: run.runId, reportPath, phase: 'failed', problem: String(reason ?? 'Backup failed').slice(0, 600) });
+        this.log('repository-failed', { runId: run.runId });
+      } catch {
+        this.status('failed', { problem: String(reason ?? 'Backup failed').slice(0, 600) });
+      }
+      this.releaseLock();
+      this.repoRun = undefined;
+      this.repository = undefined;
+      return;
+    }
     if (!this.runDir) return;
     writeJson(path.join(this.runDir,'failure.json'), { state:'failed', reason, at:new Date().toISOString() });
     const manifestFile = path.join(this.runDir,'manifest.json');
