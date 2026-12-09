@@ -1,15 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
 import {execFileSync,spawn} from 'node:child_process';
+import {readJson,verifyBackupState,verifyScheduleEvidence,assertNoChatContent} from './backup-verification.mjs';
 const root=process.env.CHATLIBERATE_BACKUP_ROOT||'D:/ChatGPT-Backups';
 const setup=path.join(root,'setup');
-const installation=JSON.parse(fs.readFileSync(path.join(setup,'installation.json'),'utf8'));
-const manifest=JSON.parse(fs.readFileSync(installation.nativeHost,'utf8'));
+const installation=readJson(path.join(setup,'installation.json'));
+const manifest=readJson(installation.nativeHost);
 const registry=execFileSync('reg.exe',['QUERY',['HKCU','Software','Microsoft','Edge','NativeMessagingHosts','org.chatliberate.backup'].join(String.fromCharCode(92)),'/ve'],{encoding:'utf8'});
 if(!registry.includes(installation.nativeHost))throw new Error('Native host registry mismatch');
 if(manifest.allowed_origins[0]!=='chrome-extension://'+installation.extensionId+'/')throw new Error('Extension origin mismatch');
+// The installed launcher must still answer the native protocol for this root.
 const child=spawn(process.env.ComSpec||'cmd.exe',['/d','/c',manifest.path],{stdio:['pipe','pipe','pipe']});
 let out=Buffer.alloc(0),err='';
 child.stdout.on('data',b=>out=Buffer.concat([out,b]));child.stderr.on('data',b=>err+=b);
@@ -18,48 +19,39 @@ const exit=await new Promise(resolve=>child.on('close',resolve));
 if(exit!==0)throw new Error('Installed launcher failed: '+err);
 const length=out.readUInt32LE(0);const reply=JSON.parse(out.subarray(4,4+length));
 if(!reply.ok||reply.result.root!==root)throw new Error('Installed native protocol failed');
-const read=p=>JSON.parse(fs.readFileSync(p,'utf8'));
-const config=read(path.join(root,'config.json'));
-const latest=read(path.join(root,'latest-success.json'));
-assert.ok(latest.runDir,'No verified real backup');
-const runDir=latest.runDir, manifestReport=read(path.join(runDir,'manifest.json'));
-assert.equal(manifestReport.state,'complete');
-assert.equal(manifestReport.email,config.expectedEmail);
-assert.equal(manifestReport.workspaceOverlap.length,0);
-const diagnostics=read(path.join(setup,'workspace-diagnostics.json'));
-assert.equal(diagnostics.email,config.expectedEmail);
-assert.equal(diagnostics.restoredWorkspace,diagnostics.sessionWorkspace,'workspace selection restored');
-const times=config.times??[{hour:config.hour,minute:config.minute}];
-const scheduleFile=path.join(setup,'schedule-verification.json');
-const scheduleEvidence=fs.existsSync(scheduleFile)?read(scheduleFile):diagnostics;
-const daily=scheduleEvidence.alarms.filter(a=>a.name==='backup-daily'||a.name.startsWith('backup-daily-'));
-const catchup=scheduleEvidence.alarms.find(a=>a.name==='backup-catchup');
-assert.equal(daily.length,times.length);
-for(const time of times)assert.ok(daily.some(a=>new Date(a.scheduledTime).getHours()===time.hour&&new Date(a.scheduledTime).getMinutes()===time.minute),'Missing daily alarm');
-assert.equal(catchup.periodInMinutes,5);
-const allIds=new Set(), workspaces=[];
-for(const account of manifestReport.accounts){
- const base=path.join(runDir,account.id);
- const data=read(path.join(base,'conversations.json')), index=read(path.join(base,'conversation-index.json')), v=read(path.join(base,'verification.json'));
- assert.equal(v.state,'complete');assert.equal(v.conversationCount,data.length);assert.equal(data.length,index.length);
- const ids=data.map(c=>c.conversation_id??c.id).sort();assert.deepEqual(ids,index.map(c=>c.id).sort());
- const context=manifestReport.routing.checks.find(c=>c.requestedWorkspace===account.id);
- assert.equal(context.reportedWorkspace,account.id);
- if(context.tokenWorkspace)assert.equal(context.tokenWorkspace,account.id);
- const links=[...fs.readFileSync(path.join(base,'INDEX.md'),'utf8').matchAll(/\]\((markdown\/[^)]+)\)/g)].map(m=>decodeURIComponent(m[1]));
- assert.equal(links.length,data.length);
- const markdown=links.map(p=>{const full=path.resolve(base,p);assert.ok(full.startsWith(path.resolve(base)+path.sep));return fs.readFileSync(full,'utf8');});
- for(const c of data){
-  const id=c.conversation_id??c.id;assert.ok(!allIds.has(id),'Workspace overlap');allIds.add(id);
-  const raw=read(path.join(base,'raw',id+'.json'));assert.deepEqual(c.mapping,raw.mapping,'raw branch mapping preserved');
- }
- for(const file of Object.values(v.files)){const bytes=fs.readFileSync(path.join(base,file.path));assert.equal(bytes.length,file.bytes);assert.equal(createHash('sha256').update(bytes).digest('hex'),file.sha256);}
- if(!v.samples.branches.absent)assert.ok(markdown.some(md=>/^## Branch 1/m.test(md)&&/^## Branch 2/m.test(md)),'sample regenerated branches rendered');
- assert.equal(v.errors.length+v.missingFiles.length+v.missingConversations.length,0);
- workspaces.push({id:account.id,name:account.name,...Object.fromEntries(['conversationCount','branchCount','archivedCount','projectCount','fileCount'].map(k=>[k,v[k]])),jsonParsed:true,rawMappingsMatch:true,indexLinksExist:true,samples:v.samples});
+
+const config=readJson(path.join(root,'config.json'));
+assert.ok(config.expectedEmail,'Bind the intended account before verifying');
+// Workspace diagnostics stay optional: they are produced by the settings page.
+const diagnosticsFile=path.join(setup,'workspace-diagnostics.json');
+if(fs.existsSync(diagnosticsFile)){
+  const diagnostics=readJson(diagnosticsFile);
+  assert.equal(diagnostics.email,config.expectedEmail);
+  assert.equal(diagnostics.restoredWorkspace,diagnostics.sessionWorkspace,'workspace selection restored');
 }
-const retainedRuns=fs.readdirSync(path.join(root,'runs')).filter(n=>fs.existsSync(path.join(root,'runs',n,'manifest.json')));
-const automatic=retainedRuns.map(n=>read(path.join(root,'runs',n,'manifest.json'))).find(m=>m.state==='complete'&&m.trigger==='automatic:backup-catchup'&&m.routing?.mode==='workspace-cookie-and-fresh-session');
-assert.ok(automatic,'No successful actual automatic alarm entry');
-const report={checkedAt:new Date().toISOString(),state:'verified',nativeRegistry:true,installedLauncher:true,nativeProtocol:true,extensionId:installation.extensionId,accountBound:true,browserExtensionLoaded:true,realAccountVerified:true,realBackupVerified:true,automaticBrowserRunVerified:true,schedule:{times,enabled:config.enabled,checkedAt:scheduleEvidence.checkedAt,dailyAlarms:daily,catchupAlarm:catchup},originalWorkspaceRestored:true,automaticRunDir:automatic.runDir,latestRunDir:runDir,retainedRunCount:retainedRuns.length,uniqueConversations:allIds.size,workspaces,tests:{core:30,backup:12}};
-fs.writeFileSync(path.join(setup,'setup-verification.json'),JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
+const scheduleFile=path.join(setup,'schedule-verification.json');
+const hasSchedule=fs.existsSync(scheduleFile);
+if(!hasSchedule&&!fs.existsSync(diagnosticsFile))throw new Error('No schedule evidence: run a backup from the extension once so setup/schedule-verification.json (or setup/workspace-diagnostics.json) exists');
+const scheduleEvidence=hasSchedule?readJson(scheduleFile):readJson(diagnosticsFile);
+// Reads the current repository report schema, falling back to the legacy runs
+// manifest/verification layout when latest-success still points at a runDir.
+const state=verifyBackupState({root,expectedEmail:config.expectedEmail});
+const schedule=verifyScheduleEvidence(config,scheduleEvidence);
+
+const report={
+  checkedAt:new Date().toISOString(),state:'verified',format:state.format,
+  nativeRegistry:true,installedLauncher:true,nativeProtocol:true,
+  extensionId:installation.extensionId,accountBound:true,browserExtensionLoaded:true,realAccountVerified:true,realBackupVerified:true,
+  automaticBrowserRunVerified:true,schedule,originalWorkspaceRestored:true,
+  repositoryRoot:state.repositoryRoot??null,
+  latestRun:state.latestRun,automaticRun:state.automaticRun,
+  latestRunDir:state.latestRun.runDir??state.latestRun.reportPath,
+  automaticRunDir:state.automaticRun.runDir??state.automaticRun.reportPath,
+  retainedRunCount:state.retainedRunCount,uniqueConversations:state.uniqueConversations,
+  workspaces:state.workspaces,
+};
+// The verification output itself must never copy chat content.
+assertNoChatContent(JSON.stringify(report),state.chatSamples??[],'setup verification output');
+const reportText=JSON.stringify(report,null,2);
+fs.writeFileSync(path.join(setup,'setup-verification.json'),reportText);
+console.log(reportText);

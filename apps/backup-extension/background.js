@@ -52,7 +52,7 @@ async function setupAlarms(config) {
   for(const time of times)await chrome.alarms.create('backup-daily-'+String(time.hour).padStart(2,'0')+String(time.minute).padStart(2,'0'),{when:nextRun(new Date(),time.hour,time.minute)});
   await native('schedule-evidence',{times,enabled:config.enabled,alarms:await chrome.alarms.getAll()});
 }
-async function runBackup(trigger='manual') {
+async function runBackup(trigger='manual',options) {
   if (running) throw new Error('Backup already running');
   running=true;
   let tab;
@@ -62,7 +62,8 @@ async function runBackup(trigger='manual') {
     const c=await native('config');
     if (!c.expectedEmail) throw new Error('Bind the intended account first');
     ({tab}=await chatTab());
-    const reply=await chrome.tabs.sendMessage(tab.id,{type:'backup-run',trigger});
+    // Automatic and manual entries share this one incremental engine path.
+    const reply=await chrome.tabs.sendMessage(tab.id,{type:'backup-run',trigger,options:options&&typeof options==='object'?options:undefined});
     if (!reply?.ok) throw new Error(reply?.error||'Browser backup failed');
     await chrome.action.setBadgeText({text:reply.result.state==='complete'?'OK':'!'});
     return await native('config');
@@ -105,7 +106,7 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
   const chatPage=sender.url?.startsWith('https://chatgpt.com/');
   if(message.type==='backup-native' && chatPage) {
     // Binding/settings are available only from our own options page.
-    if(!['config','begin','workspace','chunk','progress','finish-workspace','finish','abort'].includes(message.op)) {
+    if(!['config','begin','workspace','chunk','progress','finish-workspace','finish','abort','repo-begin','index-page','plan','conversation-refs','conversation-commit','file-unavailable','aux','workspace-finish','run-finish'].includes(message.op)) {
       respond({ok:false,error:'Operation not allowed'});return;
     }
     const {type,op,...args}=message;
@@ -124,7 +125,40 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
           return native('diagnostics',{report:{...reply.result,checkedAt:new Date().toISOString(),alarms:await chrome.alarms.getAll()}});
         } finally {await chrome.tabs.remove(tab.id).catch(()=>{});}
       }
-      if(message.op==='run') return runBackup();
+      if(message.op==='export'){
+        // Offline repository export: never opens a chat tab and never fetches.
+        if(running)throw new Error('Wait for the active backup before exporting');
+        const c=await native('config');
+        if(!c.expectedEmail)throw new Error('Bind the intended account first');
+        return native('repo-export-zip',{email:c.expectedEmail,...(message.workspaceId?{workspaceId:message.workspaceId}:{})});
+      }
+      if(message.op==='current-conversation'){
+        // Identify the user's actual chat tab without opening or navigating one.
+        // Host permission covers chatgpt.com, so no broad "tabs" permission is
+        // needed; tabs without our content script are skipped.
+        const tabs=await chrome.tabs.query({url:'https://chatgpt.com/*'});
+        const candidates=[...tabs].sort((a,b)=>Number(b.active===true)-Number(a.active===true));
+        for(const tab of candidates){
+          if(typeof tab.id!=='number')continue;
+          try {
+            const reply=await chrome.tabs.sendMessage(tab.id,{type:'backup-current-conversation'});
+            if(reply?.ok&&typeof reply.id==='string'&&/^[a-zA-Z0-9_-]{1,180}$/.test(reply.id))return {id:reply.id};
+          } catch(error) {
+            if(!/Receiving end does not exist|Could not establish connection/.test(error.message)) throw error;
+          }
+        }
+        throw new Error('未找到当前 ChatGPT 对话；请先打开要强制备份的对话再重试');
+      }
+      // The options page must not hold a message channel open for the whole
+      // run: Chrome closes it after a few minutes (MV3), aborting the UI. Start
+      // the run detached and let the page poll `status` instead. runBackup
+      // already persists errors to lastError/badge, so swallowing the rejection
+      // only prevents an unhandled promise.
+      if(message.op==='run') {
+        if(running) throw new Error('Backup already running');
+        runBackup('manual',message.options).catch(()=>{});
+        return {started:true};
+      }
       if(message.op==='catchup') {
         await chrome.storage.local.set({lastAttempt:0});
         await chrome.alarms.create('backup-catchup',{when:Date.now()+5000,periodInMinutes:5});

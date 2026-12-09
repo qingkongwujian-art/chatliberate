@@ -84,6 +84,18 @@ export async function fetchWithRetry(
   options: RequestInit,
   retries = 5,
 ): Promise<Response> {
+  // Retry waits are bounded so a hostile/unexpected Retry-After can never turn
+  // a rate limit into an unbounded sleep or a retry storm.
+  const MAX_RETRY_WAIT_MS = 120_000;
+  const retryWait = (response: Response, attempt: number): number => {
+    const header = response.headers.get('retry-after');
+    const seconds = header === null ? NaN : Number.parseInt(header, 10);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, MAX_RETRY_WAIT_MS);
+    }
+    return Math.min(1000 * 2 ** attempt, MAX_RETRY_WAIT_MS);
+  };
+
   for (let attempt = 0; attempt < retries; attempt++) {
     const response = await fetch(url, { ...options, cache: 'no-store' });
 
@@ -96,22 +108,24 @@ export async function fetchWithRetry(
     }
 
     if (response.status === 429) {
-      const retryAfter = parseInt(response.headers.get('retry-after') || '60', 10);
-      const waitMs = (retryAfter > 0 ? retryAfter : 30 + attempt * 15) * 1000;
-      await sleep(waitMs);
+      if (attempt === retries - 1) throw new Error('Rate limited after maximum retries');
+      await sleep(retryWait(response, attempt));
       continue;
     }
 
     if (!response.ok) {
       if (response.status === 404) {
-        const error = new Error(`Not found: ${url}`);
-        (error as Error & { noRetry?: boolean }).noRetry = true;
+        const error = new Error(`Not found: ${url}`) as Error & { noRetry?: boolean; status?: number };
+        error.noRetry = true;
+        error.status = response.status;
         throw error;
       }
       if (attempt === retries - 1) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+        const error = new Error(`HTTP ${response.status}: ${response.statusText}`) as Error & { status?: number };
+        error.status = response.status;
+        throw error;
       }
-      await sleep(2000 * (attempt + 1));
+      await sleep(Math.min(2000 * (attempt + 1), MAX_RETRY_WAIT_MS));
       continue;
     }
 
